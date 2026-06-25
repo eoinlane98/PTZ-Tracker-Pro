@@ -139,9 +139,18 @@ Takeaway: **use YOLO** (HOG is a zero-install fallback only), and on a clear sin
 subject **yolov8n is plenty** — it hits 100% at real-time on CPU, so the larger models
 just cost speed. Step up to `s`/`m` only when `n`'s detection rate drops on harder scenes.
 
-The detection % above is *any-person* detection. On the stage clip there's also a
-foreground audience, so the `track.roi` zone isolates the on-stage presenter — with the
-zone, the presenter is held ~95% of frames (the prediction filter bridges detection gaps).
+**With the tracking zone** (`track.roi`) excluding the foreground audience, re-running
+the sweep on the stage clip gives *presenter-specific* numbers:
+
+| model | presenter detect% | track% | fps |
+|---|---|---|---|
+| yolov8n | 100% | 100% | 17 |
+| yolov8s | 100% | 100% | 8 |
+| yolov8m | 100% | 100% | 4 |
+
+So on this clip **yolov8n + the zone holds the presenter 100% of frames at real-time** —
+no need for a bigger model. (HOG, the zero-install fallback, manages ~67% detection /
+~95% track here thanks to the prediction filter, but YOLO is the clear choice.)
 
 ### Detector on a CPU-only machine (no NVIDIA GPU)
 
