@@ -173,13 +173,9 @@ def _bar(ex: float, width: int = 21) -> str:
     return "[" + "".join(cells) + "]"
 
 
-def cmd_eval(args) -> None:
-    """Run the real detector + tracker over a video file → annotated video + metrics.
-
-    Validates the detection half on real footage with no camera: detection runs every
-    frame, the tracker computes the PTZ commands it *would* send, and each frame is
-    annotated (box, reticle, drive meters) into an output video.
-    """
+def _run_eval(cfg: Config, input_path: str, work_width: int,
+              write_path: str | None, max_frames: int) -> dict:
+    """Run detector+tracker over a video; return metrics. Writes annotated video if asked."""
     import time
 
     import cv2
@@ -191,15 +187,9 @@ def cmd_eval(args) -> None:
     from .video.capture import OpenCVCapture
     from .video.resize import ResizingSource
 
-    cfg = load(args.config) if args.config else Config()
-    if args.detector:
-        cfg.detect.backend = args.detector
-    if cfg.detect.scale_width == 0:
-        cfg.detect.scale_width = 640  # keep CPU detection real-time-ish
-
-    inner = OpenCVCapture(args.input)
+    inner = OpenCVCapture(input_path)
     fps = inner.fps or 24.0
-    source = ResizingSource(inner, args.work_width)
+    source = ResizingSource(inner, work_width)
     loop = TrackingLoop(
         source, build_detector(cfg), TrackController(cfg.controller), MockCamera(),
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, target_mode=cfg.track.target_mode,
@@ -207,10 +197,10 @@ def cmd_eval(args) -> None:
         detect_hz=0.0,  # detect every frame to measure raw detection capability
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
     )
-    writer = cv2.VideoWriter(args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps,
-                             (source.width, source.height))
-    print(f"eval: {args.input} ({source.width}x{source.height} @ {fps:g}fps) "
-          f"detector={cfg.detect.backend} -> {args.output}")
+    writer = None
+    if write_path:
+        writer = cv2.VideoWriter(write_path, cv2.VideoWriter_fourcc(*"mp4v"), fps,
+                                 (source.width, source.height))
 
     total = detected = found = 0
     pans: list[float] = []
@@ -220,28 +210,72 @@ def cmd_eval(args) -> None:
         res = loop.run_once(now=i / fps)
         if res.frame is None:
             break
-        writer.write(draw_overlay(res.frame, res, None, cfg.controller.target_size))
+        if writer is not None:
+            writer.write(draw_overlay(res.frame, res, None, cfg.controller.target_size))
         total += 1
         detected += int(res.detected)
         found += int(res.found)
         pans.append(res.command.pan)
         i += 1
-        if args.max_frames and i >= args.max_frames:
+        if max_frames and i >= max_frames:
             break
-    writer.release()
+    if writer is not None:
+        writer.release()
     source.close()
 
     elapsed = time.monotonic() - t0
     jerk = max((abs(pans[k] - pans[k - 1]) for k in range(1, len(pans))), default=0.0)
+    return {
+        "frames": total,
+        "detect_pct": 100 * detected / total if total else 0.0,
+        "track_pct": 100 * found / total if total else 0.0,
+        "fps": total / elapsed if elapsed else 0.0,
+        "jerk": jerk,
+        "size": (source.width, source.height),
+    }
+
+
+#: models swept by `eval --compare`, smallest/fastest to largest/most-accurate
+_COMPARE_MODELS = ["yolov8n.pt", "yolov8s.pt", "yolov8m.pt"]
+
+
+def cmd_eval(args) -> None:
+    """Run the real detector + tracker over a video file → annotated video + metrics.
+
+    Validates the detection half on real footage with no camera. With --compare, sweeps
+    several YOLO model sizes and prints a recall/speed tradeoff table instead.
+    """
+    cfg = load(args.config) if args.config else Config()
+    if args.detector:
+        cfg.detect.backend = args.detector
+    if cfg.detect.scale_width == 0:
+        cfg.detect.scale_width = 640  # keep CPU detection real-time-ish
+
+    if args.compare:
+        cfg.detect.backend = "yolo"
+        print(f"eval --compare: {args.input} (downscaled to {args.work_width}w, "
+              f"detect @ {cfg.detect.scale_width}w)\n")
+        print(f"{'model':12}{'detect%':>9}{'track%':>9}{'fps':>8}{'jerk':>8}")
+        for model in _COMPARE_MODELS:
+            cfg.detect.model = model
+            try:
+                m = _run_eval(cfg, args.input, args.work_width, None, args.max_frames)
+            except Exception as exc:  # noqa: BLE001 — a model may fail to download/load
+                print(f"{model:12}  failed: {exc}")
+                continue
+            print(f"{model:12}{m['detect_pct']:>8.0f}%{m['track_pct']:>8.0f}%"
+                  f"{m['fps']:>8.1f}{m['jerk']:>8.2f}")
+        print("\ntrack% > detect% because the filter predicts through detection gaps.")
+        return
+
+    print(f"eval: {args.input} detector={cfg.detect.backend} -> {args.output}")
+    m = _run_eval(cfg, args.input, args.work_width, args.output, args.max_frames)
     print("\n--- eval metrics ---")
-    print(f"frames processed     : {total}")
-    print(f"detection rate       : {detected}/{total} "
-          f"({100 * detected / total:.0f}%)" if total else "n/a")
-    print(f"active-track rate     : {found}/{total} "
-          f"({100 * found / total:.0f}%)" if total else "n/a")
-    print(f"processing speed     : {total / elapsed:.1f} fps "
-          f"({elapsed:.1f}s for {total} frames)")
-    print(f"max pan jerk/frame    : {jerk:.3f}")
+    print(f"frames processed   : {m['frames']}  ({m['size'][0]}x{m['size'][1]})")
+    print(f"detection rate     : {m['detect_pct']:.0f}%")
+    print(f"active-track rate  : {m['track_pct']:.0f}%")
+    print(f"processing speed   : {m['fps']:.1f} fps")
+    print(f"max pan jerk/frame : {m['jerk']:.3f}")
     print(f"\nwrote annotated video: {args.output}")
 
 
@@ -290,6 +324,8 @@ def main(argv: list[str] | None = None) -> None:
     pe.add_argument("--work-width", type=int, default=1280,
                     help="downscale frames to this width for processing/output")
     pe.add_argument("--max-frames", type=int, default=0, help="stop after N frames (0=all)")
+    pe.add_argument("--compare", action="store_true",
+                    help="sweep YOLO model sizes (n/s/m) and print a recall/speed table")
     pe.set_defaults(func=cmd_eval)
 
     args = p.parse_args(argv)

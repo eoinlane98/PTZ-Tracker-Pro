@@ -101,9 +101,25 @@ python -m ptztrack eval --input clip.mov --output annotated.mp4 --detector yolo
 
 It downscales (even 4K) to a working width, runs detection every frame, and reports
 detection rate, active-track rate (higher — the filter predicts through gaps),
-processing fps, and motion smoothness. On a 4K/24 test clip on a CPU, YOLOv8n scored
-~65% detection / ~73% track at ~15 fps, versus ~3% for HOG — so use YOLO for anything
-real; HOG is only a zero-install fallback.
+processing fps, and motion smoothness.
+
+**Compare model sizes** to pick the recall/speed sweet spot for your scene:
+
+```bash
+python -m ptztrack eval --input clip.mov --compare   # sweeps yolov8 n / s / m
+```
+
+Findings on free stock test clips (CPU, no GPU):
+
+| clip | yolov8n | yolov8s | yolov8m |
+|---|---|---|---|
+| single presenter on a conference stage | 100% @ 20 fps | 100% @ 9 fps | 100% @ 4 fps |
+| busy 4K desk close-up | ~65% @ 15 fps | — | — |
+| (HOG, any real footage) | ~3% | | |
+
+Takeaway: **use YOLO** (HOG is a zero-install fallback only), and on a clear single
+subject **yolov8n is plenty** — it hits 100% at real-time on CPU, so the larger models
+just cost speed. Step up to `s`/`m` only when `n`'s detection rate drops on harder scenes.
 
 ### Detector on a CPU-only machine (no NVIDIA GPU)
 
