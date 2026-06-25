@@ -32,6 +32,16 @@ target_mode = "most_central"  # "largest" | "most_central" | "locked"
 # that would otherwise steal the lock. Full frame [0,0,1,1] = no restriction.
 roi            = [0.0, 0.0, 1.0, 1.0]
 max_box_height = 0.0    # ignore detections taller than this fraction (too-close people); 0=off
+# Pan/tilt soft limits: never drive past these normalized positions (-1..1, 0=center).
+# Full range [-1,1] = no limit. The camera eases to a stop within limit_margin of a
+# bound. Position is estimated by integrating commands (assumes centered at startup);
+# limit_pan_rate/limit_tilt_rate calibrate normalized-position change per full-speed
+# second — tune to your camera, or leave the defaults.
+pan_limits      = [-1.0, 1.0]
+tilt_limits     = [-1.0, 1.0]
+limit_margin    = 0.15
+limit_pan_rate  = 0.6
+limit_tilt_rate = 0.5
 lost_grace_s = 0.6
 loop_hz     = 20.0      # control rate; keep <= ~25 (AW needs >=40ms between cmds)
 lead_gain     = 0.0     # >0 = lead framing: give the subject room in their travel dir

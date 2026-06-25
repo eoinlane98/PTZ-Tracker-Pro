@@ -94,6 +94,9 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
         roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,
+        pan_limits=tuple(cfg.track.pan_limits), tilt_limits=tuple(cfg.track.tilt_limits),
+        limit_margin=cfg.track.limit_margin,
+        limit_pan_rate=cfg.track.limit_pan_rate, limit_tilt_rate=cfg.track.limit_tilt_rate,
         override=build_override(cfg, camera),
     )
 
@@ -204,6 +207,9 @@ def _run_eval(cfg: Config, input_path: str, work_width: int,
         detect_hz=0.0,  # detect every frame to measure raw detection capability
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
         roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,
+        pan_limits=tuple(cfg.track.pan_limits), tilt_limits=tuple(cfg.track.tilt_limits),
+        limit_margin=cfg.track.limit_margin,
+        limit_pan_rate=cfg.track.limit_pan_rate, limit_tilt_rate=cfg.track.limit_tilt_rate,
     )
     writer = None
     if write_path:

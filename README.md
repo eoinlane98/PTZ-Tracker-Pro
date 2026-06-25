@@ -47,6 +47,9 @@ aim marker, velocity arrow, the zoom-to-size framing guide, and pan/tilt/zoom me
 - **Tracking zone** — restrict tracking to a stage region (`track.roi`) and/or drop
   too-close detections (`track.max_box_height`), so foreground **audience members don't
   steal the lock** from the on-stage presenter.
+- **Pan/tilt soft limits** — never drive past configured bounds (`track.pan_limits` /
+  `track.tilt_limits`); the camera eases to a smooth stop near a limit and can still
+  move back toward center. Keeps the shot from panning off-stage.
 - **Zoom-to-size auto-zoom** — holds the subject at a constant fraction of frame height
   by driving zoom, so framing stays consistent as they move toward/away from the camera
   (`controller.target_size`; off by default). The preview draws the target-framing guide.

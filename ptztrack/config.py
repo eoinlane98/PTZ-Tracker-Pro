@@ -50,6 +50,15 @@ class TrackConfig:
     # ignore detections taller than this fraction of frame height (too-close
     # foreground people). 0 = no size limit.
     max_box_height: float = 0.0
+    # pan/tilt soft limits: never drive past these normalized positions (-1..1, 0=center).
+    # Full range [-1,1] = no limit. The tracker eases to a stop within limit_margin of a
+    # bound. Position is estimated by integrating commands; limit_*_rate calibrate how
+    # fast a full-speed command moves the (normalized) position per second.
+    pan_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
+    tilt_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
+    limit_margin: float = 0.15
+    limit_pan_rate: float = 0.6
+    limit_tilt_rate: float = 0.5
     lost_grace_s: float = 0.6      # keep last command this long after losing subject
     loop_hz: float = 20.0          # control loop rate (<= ~25 per AW 40ms gap)
     # lead framing: shift the aim point this much per unit of subject velocity, so a

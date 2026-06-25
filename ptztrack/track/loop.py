@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
 from .filter import AlphaBetaTracker
+from .limits import soft_limit
 from .select import filter_candidates, keep_lock, pick_target
 
 
@@ -46,6 +47,10 @@ class TrackingLoop:
                  filter_alpha: float = 0.5, filter_beta: float = 0.2,
                  roi: tuple[float, float, float, float] | None = None,
                  max_box_height: float = 0.0,
+                 pan_limits: tuple[float, float] = (-1.0, 1.0),
+                 tilt_limits: tuple[float, float] = (-1.0, 1.0),
+                 limit_margin: float = 0.15,
+                 limit_pan_rate: float = 0.6, limit_tilt_rate: float = 0.5,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
         self.detector = detector
@@ -58,6 +63,14 @@ class TrackingLoop:
         self.lead_gain = lead_gain
         self.roi = roi
         self.max_box_height = max_box_height
+        self.pan_limits = pan_limits
+        self.tilt_limits = tilt_limits
+        self.limit_margin = limit_margin
+        self.limit_pan_rate = limit_pan_rate
+        self.limit_tilt_rate = limit_tilt_rate
+        self._limits_active = pan_limits != (-1.0, 1.0) or tilt_limits != (-1.0, 1.0)
+        self._est_pan = 0.0   # normalized position estimate for soft limits
+        self._est_tilt = 0.0
         self.override = override
         self.clock = clock
         self.enabled = True
@@ -82,6 +95,19 @@ class TrackingLoop:
         self.controller.reset()
         self.filter.reset()
         self._locked = None
+
+    def _drive(self, cmd: PanTiltZoom, dt: float) -> PanTiltZoom:
+        """Apply pan/tilt soft limits, send to the camera, and update the position
+        estimate. Returns the (possibly limited) command actually sent."""
+        if self._limits_active:
+            cmd = soft_limit(cmd, self._est_pan, self._est_tilt,
+                             self.pan_limits, self.tilt_limits, self.limit_margin)
+            self._est_pan = _clamp(self._est_pan + cmd.pan * self.limit_pan_rate * dt,
+                                   -1.0, 1.0)
+            self._est_tilt = _clamp(self._est_tilt + cmd.tilt * self.limit_tilt_rate * dt,
+                                    -1.0, 1.0)
+        self.camera.drive(cmd)
+        return cmd
 
     def _detection_due(self, now: float) -> bool:
         return (self._detect_period <= 0.0 or self._last_detect_t is None
@@ -133,7 +159,7 @@ class TrackingLoop:
             aim_y = _clamp(self.aim_y - self.lead_gain * vy, 0.15, 0.85)
             cmd = self.controller.update(
                 FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
-            self.camera.drive(cmd)
+            cmd = self._drive(cmd, dt)
             return StepResult(target=est, command=cmd, found=True, frame=frame,
                               velocity=(vx, vy), aim=(aim_x, aim_y),
                               detected=detected is not None)
@@ -142,7 +168,7 @@ class TrackingLoop:
         cmd = self.controller.coast_to_stop()
         self.filter.reset()
         self._locked = None
-        self.camera.drive(cmd)
+        cmd = self._drive(cmd, dt)
         return StepResult(target=None, command=cmd, found=False, frame=frame,
                           aim=(self.aim_x, self.aim_y), detected=detected is not None)
 
