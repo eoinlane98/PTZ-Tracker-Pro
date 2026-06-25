@@ -76,6 +76,12 @@ def build_override(cfg: Config, camera):
     )
 
 
+def roi_tuple(cfg: Config) -> tuple[float, float, float, float] | None:
+    """Config ROI as a tuple, or None when it's the full frame (no restriction)."""
+    roi = tuple(cfg.track.roi)
+    return None if roi == (0.0, 0.0, 1.0, 1.0) else roi
+
+
 def _make_loop(cfg: Config) -> TrackingLoop:
     camera = build_camera(cfg)
     source = build_source(cfg, camera)
@@ -87,6 +93,7 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         target_mode=cfg.track.target_mode, lost_grace_s=cfg.track.lost_grace_s,
         lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
+        roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,
         override=build_override(cfg, camera),
     )
 
@@ -114,7 +121,7 @@ def run_preview(loop: TrackingLoop, hz: float) -> None:
                 if dt > 0:
                     fps = 0.9 * fps + 0.1 * (1.0 / dt)
                 cv2.imshow("PTZ Tracker Pro",
-                           draw_overlay(res.frame, res, fps, target_size))
+                           draw_overlay(res.frame, res, fps, target_size, loop.roi))
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
@@ -196,6 +203,7 @@ def _run_eval(cfg: Config, input_path: str, work_width: int,
         lost_grace_s=cfg.track.lost_grace_s, lead_gain=cfg.track.lead_gain,
         detect_hz=0.0,  # detect every frame to measure raw detection capability
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
+        roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,
     )
     writer = None
     if write_path:
@@ -211,7 +219,8 @@ def _run_eval(cfg: Config, input_path: str, work_width: int,
         if res.frame is None:
             break
         if writer is not None:
-            writer.write(draw_overlay(res.frame, res, None, cfg.controller.target_size))
+            writer.write(draw_overlay(res.frame, res, None, cfg.controller.target_size,
+                                      roi_tuple(cfg)))
         total += 1
         detected += int(res.detected)
         found += int(res.found)

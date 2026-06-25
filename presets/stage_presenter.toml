@@ -35,7 +35,12 @@ scale_width = 640           # detect downscaled — plenty to find a presenter
 [track]
 aim_x        = 0.5          # keep the presenter horizontally centered
 aim_y        = 0.42         # slightly high -> headroom for a standing presenter
-target_mode  = "largest"    # single on-stage subject = the biggest person box
+target_mode  = "most_central"  # the on-stage presenter sits near frame center
+# Tracking zone: only follow subjects on the stage. Excludes foreground audience
+# (who, being close to camera, look LARGER than the presenter and otherwise steal the
+# lock). Tune x0,y0,x1,y1 to your framing. max_box_height drops too-close foreground.
+roi            = [0.18, 0.0, 0.80, 0.82]
+max_box_height = 0.85
 lost_grace_s = 1.0          # hold through brief occlusion (lectern) / a dropped frame
 loop_hz      = 20.0
 # Lead framing: give the presenter room ahead in their walking direction.

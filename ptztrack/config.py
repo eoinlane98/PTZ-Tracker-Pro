@@ -43,6 +43,13 @@ class TrackConfig:
     aim_x: float = 0.5             # desired subject position (fraction of frame)
     aim_y: float = 0.45            # slightly above center keeps a standing subject framed
     target_mode: str = "most_central"  # "largest" | "most_central" | "locked"
+    # tracking zone: only track subjects whose center is inside this rectangle
+    # (fractions of frame: x0, y0, x1, y1). Use it to exclude foreground audience /
+    # off-stage areas. Full frame = no restriction.
+    roi: list[float] = field(default_factory=lambda: [0.0, 0.0, 1.0, 1.0])
+    # ignore detections taller than this fraction of frame height (too-close
+    # foreground people). 0 = no size limit.
+    max_box_height: float = 0.0
     lost_grace_s: float = 0.6      # keep last command this long after losing subject
     loop_hz: float = 20.0          # control loop rate (<= ~25 per AW 40ms gap)
     # lead framing: shift the aim point this much per unit of subject velocity, so a

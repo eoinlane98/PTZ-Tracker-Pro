@@ -12,7 +12,9 @@ PID controller → pan/tilt/zoom speed commands** back to the camera.
 **Tracking real footage — before → after** (left: raw clip; right: the live tracker
 overlay with detection box, aim reticle, framing guide, and pan/tilt/zoom meters):
 
-Keynote speaker walking across a stage (static wide shot):
+Keynote speaker walking across a stage (static wide shot). The yellow **ZONE** box is
+the tracking region — foreground audience members are outside it, so the lock stays on
+the on-stage presenter:
 
 ![Keynote speaker on a stage, before and after tracking](docs/demos/stage_before_after.gif)
 
@@ -42,6 +44,9 @@ aim marker, velocity arrow, the zoom-to-size framing guide, and pan/tilt/zoom me
   loop (CPU-friendly) and brief occlusions are coasted through (`track.detect_hz`).
 - **Lead framing** — biases the aim point in the direction of travel so a walking
   subject has room ahead of them (`track.lead_gain`).
+- **Tracking zone** — restrict tracking to a stage region (`track.roi`) and/or drop
+  too-close detections (`track.max_box_height`), so foreground **audience members don't
+  steal the lock** from the on-stage presenter.
 - **Zoom-to-size auto-zoom** — holds the subject at a constant fraction of frame height
   by driving zoom, so framing stays consistent as they move toward/away from the camera
   (`controller.target_size`; off by default). The preview draws the target-framing guide.
@@ -133,6 +138,10 @@ Findings on free stock test clips (CPU, no GPU):
 Takeaway: **use YOLO** (HOG is a zero-install fallback only), and on a clear single
 subject **yolov8n is plenty** — it hits 100% at real-time on CPU, so the larger models
 just cost speed. Step up to `s`/`m` only when `n`'s detection rate drops on harder scenes.
+
+The detection % above is *any-person* detection. On the stage clip there's also a
+foreground audience, so the `track.roi` zone isolates the on-stage presenter — with the
+zone, the presenter is held ~95% of frames (the prediction filter bridges detection gaps).
 
 ### Detector on a CPU-only machine (no NVIDIA GPU)
 

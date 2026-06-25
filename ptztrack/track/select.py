@@ -16,6 +16,28 @@ from __future__ import annotations
 from ..models import Box
 
 
+def in_roi(box: Box, fw: int, fh: int, roi: tuple[float, float, float, float]) -> bool:
+    """True if the box center is inside the region of interest (fractions of frame)."""
+    x0, y0, x1, y1 = roi
+    cx, cy = box.cx / fw, box.cy / fh
+    return x0 <= cx <= x1 and y0 <= cy <= y1
+
+
+def filter_candidates(boxes: list[Box], fw: int, fh: int, *,
+                      roi: tuple[float, float, float, float] | None = None,
+                      max_h: float = 0.0) -> list[Box]:
+    """Drop detections outside the tracking zone or larger than ``max_h`` of frame
+    height (too-close foreground, e.g. audience members in front of the stage)."""
+    out = []
+    for b in boxes:
+        if roi is not None and not in_roi(b, fw, fh, roi):
+            continue
+        if max_h > 0.0 and b.h / fh > max_h:
+            continue
+        out.append(b)
+    return out
+
+
 def _dist2_to_aim(b: Box, fw: int, fh: int, aim_x: float, aim_y: float) -> float:
     dx = b.cx / fw - aim_x
     dy = b.cy / fh - aim_y

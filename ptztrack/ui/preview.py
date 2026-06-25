@@ -23,16 +23,25 @@ def _status(result) -> tuple[str, tuple[int, int, int]]:
     return "TRACKING", _GREEN
 
 
-def draw_overlay(frame, result, fps: float | None = None, target_size: float = 0.0):
+def draw_overlay(frame, result, fps: float | None = None, target_size: float = 0.0,
+                 roi: tuple[float, float, float, float] | None = None):
     """Return an annotated copy of ``frame`` for the given :class:`StepResult`.
 
     ``target_size`` (>0) draws the desired subject-height framing guide for the
-    zoom-to-size feature.
+    zoom-to-size feature. ``roi`` (if given) draws the tracking zone.
     """
     import cv2
 
     img = frame.copy()
     h, w = img.shape[:2]
+
+    # tracking zone (subjects outside it are ignored — e.g. foreground audience)
+    if roi is not None:
+        rx0, ry0, rx1, ry1 = roi
+        cv2.rectangle(img, (int(rx0 * w), int(ry0 * h)), (int(rx1 * w), int(ry1 * h)),
+                      (200, 200, 60), 1)
+        cv2.putText(img, "ZONE", (int(rx0 * w) + 4, int(ry0 * h) + 16),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 60), 1)
 
     # center reticle (where we want the subject to end up is the aim marker below)
     cx, cy = w // 2, h // 2

@@ -53,10 +53,12 @@ def _label(img, text):
     return img
 
 
-def before_after_gif(input_path: str, out_path: str, target_size: float = 0.0) -> None:
-    cfg = Config()
+def before_after_gif(input_path: str, out_path: str, cfg: Config,
+                     target_size: float = 0.0) -> None:
     cfg.detect.backend = "yolo"        # real detector for real footage
     cfg.detect.scale_width = 640
+    roi = tuple(cfg.track.roi)
+    roi = None if roi == (0.0, 0.0, 1.0, 1.0) else roi
     inner = OpenCVCapture(input_path)
     fps = inner.fps or 24.0
     source = ResizingSource(inner, 960)
@@ -64,8 +66,9 @@ def before_after_gif(input_path: str, out_path: str, target_size: float = 0.0) -
         source, build_detector(cfg), TrackController(replace(cfg.controller,
                                                              target_size=target_size)),
         MockCamera(), aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
-        target_mode="largest", detect_hz=0.0,
+        target_mode=cfg.track.target_mode, detect_hz=0.0,
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
+        roi=roi, max_box_height=cfg.track.max_box_height,
     )
     stride = max(1, round(fps / OUT_FPS))
     ph = round(PANEL_W * source.height / source.width)
@@ -77,7 +80,7 @@ def before_after_gif(input_path: str, out_path: str, target_size: float = 0.0) -
             break
         if i % stride == 0:
             raw = _label(cv2.resize(res.frame, (PANEL_W, ph)), "BEFORE")
-            ann = _label(cv2.resize(draw_overlay(res.frame, res, None, target_size),
+            ann = _label(cv2.resize(draw_overlay(res.frame, res, None, target_size, roi),
                                     (PANEL_W, ph)), "AFTER (tracking)")
             divider = np.full((ph, 3, 3), 255, np.uint8)
             combo = np.hstack([raw, divider, ann])
@@ -127,9 +130,11 @@ def main() -> None:
     os.makedirs(OUT, exist_ok=True)
     preview_gif(f"{OUT}/preview_sim.gif")
     if args.stage and os.path.exists(args.stage):
-        before_after_gif(args.stage, f"{OUT}/stage_before_after.gif")
+        # stage clip has foreground audience -> use the preset's tracking zone
+        before_after_gif(args.stage, f"{OUT}/stage_before_after.gif",
+                         load("presets/stage_presenter.toml"))
     if args.desk and os.path.exists(args.desk):
-        before_after_gif(args.desk, f"{OUT}/desk_before_after.gif")
+        before_after_gif(args.desk, f"{OUT}/desk_before_after.gif", Config())
 
 
 if __name__ == "__main__":

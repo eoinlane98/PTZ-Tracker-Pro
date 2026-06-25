@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
 from .filter import AlphaBetaTracker
-from .select import keep_lock, pick_target
+from .select import filter_candidates, keep_lock, pick_target
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -44,6 +44,8 @@ class TrackingLoop:
                  target_mode: str = "most_central", lost_grace_s: float = 0.6,
                  lead_gain: float = 0.0, detect_hz: float = 0.0,
                  filter_alpha: float = 0.5, filter_beta: float = 0.2,
+                 roi: tuple[float, float, float, float] | None = None,
+                 max_box_height: float = 0.0,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
         self.detector = detector
@@ -54,6 +56,8 @@ class TrackingLoop:
         self.target_mode = target_mode
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
+        self.roi = roi
+        self.max_box_height = max_box_height
         self.override = override
         self.clock = clock
         self.enabled = True
@@ -95,7 +99,9 @@ class TrackingLoop:
         # Run detection only when due (lets it run slower than the control loop).
         detected: Box | None = None
         if frame is not None and self._detection_due(now):
-            detected = self._select(self.detector.detect(frame), fw, fh)
+            boxes = filter_candidates(self.detector.detect(frame), fw, fh,
+                                      roi=self.roi, max_h=self.max_box_height)
+            detected = self._select(boxes, fw, fh)
             if detected is not None:
                 dt_det = dt if self._last_detect_t is None else max(1e-3, now - self._last_detect_t)
                 self.filter.update(detected.cx / fw, detected.cy / fh, dt_det)

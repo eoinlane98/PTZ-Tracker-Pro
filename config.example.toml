@@ -27,6 +27,11 @@ scale_width = 640       # detect on a frame downscaled to this width (0 = full r
 aim_x       = 0.5       # desired subject position across the frame (0..1)
 aim_y       = 0.45      # slightly above center frames a standing person well
 target_mode = "most_central"  # "largest" | "most_central" | "locked"
+# Tracking zone: only follow subjects whose center is inside this rectangle
+# (x0,y0,x1,y1 as fractions). Use it to exclude foreground audience / off-stage areas
+# that would otherwise steal the lock. Full frame [0,0,1,1] = no restriction.
+roi            = [0.0, 0.0, 1.0, 1.0]
+max_box_height = 0.0    # ignore detections taller than this fraction (too-close people); 0=off
 lost_grace_s = 0.6
 loop_hz     = 20.0      # control rate; keep <= ~25 (AW needs >=40ms between cmds)
 lead_gain     = 0.0     # >0 = lead framing: give the subject room in their travel dir
