@@ -1,0 +1,64 @@
+# PTZ Tracker Pro — preset: single presenter walking a stage.
+#
+# Tuning rationale for this scene:
+#   * Motion is mostly horizontal (pacing); vertical barely changes (standing).
+#   * Broadcast look = smooth, no jitter, no whip-pans. We favor smoothness over
+#     snappy response (heavier slew limiting, generous dead-zones, damped gains).
+#   * A walking subject is a moving target: pure proportional control trails behind,
+#     so pan carries a modest integral term to keep the presenter centered, not lagging.
+#   * One subject on stage -> pick the LARGEST person box, so a stray audience head
+#     near frame edge can't steal the lock.
+#
+# Copy to config.toml and set camera.host + video.device, then:
+#   python -m ptztrack run --config config.toml
+# Preview the gains with no hardware:
+#   python -m ptztrack sim --config presets/stage_presenter.toml
+
+[camera]
+backend = "aw"
+host    = "192.168.0.10"   # <-- set to your AW-UE150 IP
+scheme  = "http"
+
+[video]
+source = "capture"          # SDI router -> capture card
+device = "0"               # <-- set to your capture device index
+width  = 1280
+height = 720
+fps    = 30.0
+
+[detect]
+backend     = "hog"         # CPU person detector (no GPU); try "yolo" for accuracy
+min_score   = 0.5           # a touch strict to reject weak audience detections
+classes     = [0]
+scale_width = 640           # detect downscaled — plenty to find a presenter
+
+[track]
+aim_x        = 0.5          # keep the presenter horizontally centered
+aim_y        = 0.42         # slightly high -> headroom for a standing presenter
+target_mode  = "largest"    # single on-stage subject = the biggest person box
+lost_grace_s = 1.0          # hold through brief occlusion (lectern) / a dropped frame
+loop_hz      = 20.0
+
+[controller]
+# Horizontal: do the work, but smoothly. The integral term removes the trailing
+# lag behind a walking subject; the speed cap is high enough to keep up with a brisk
+# pace, while slew limiting keeps starts/stops smooth. (Tuned against the sim to beat
+# the default on centering at equal smoothness; a real presenter pauses, so on-stage
+# centering is tighter than the continuous-motion sim suggests.)
+deadzone_x = 0.05
+pan_kp     = 1.3
+pan_ki     = 0.5
+pan_kd     = 0.25
+max_pan    = 0.85          # keep up with a brisk walk without whip-panning
+
+# Vertical: gentle. Wide dead-zone so normal walking doesn't bob the camera.
+deadzone_y = 0.12
+tilt_kp    = 0.7
+tilt_ki    = 0.0
+tilt_kd    = 0.15
+max_tilt   = 0.35
+
+max_slew   = 0.12          # smooth acceleration/deceleration (lower = silkier)
+
+# Fixed framing for a stage shot — no auto-zoom.
+target_size = 0.0

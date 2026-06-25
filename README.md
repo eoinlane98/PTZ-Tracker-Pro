@@ -39,6 +39,22 @@ pip install -e .                        # numpy, opencv-python, httpx
 python -m ptztrack run --config config.toml
 ```
 
+### Presets
+
+Scene-tuned configs live in `presets/`. For a single presenter walking a stage:
+
+```bash
+cp presets/stage_presenter.toml config.toml   # set camera.host + video.device
+python -m ptztrack run --config config.toml
+# preview the tuning with no hardware:
+python -m ptztrack sim --config presets/stage_presenter.toml
+```
+
+This preset favors broadcast-smooth motion: pan carries a small integral term so the
+camera doesn't trail a walking subject, tilt is gentle with a wide dead-zone (standing
+height barely changes), moves are slew-limited, and `largest`-box selection keeps the
+lock on the on-stage presenter rather than a stray audience head.
+
 ### Detector on a CPU-only machine (no NVIDIA GPU)
 
 Default is the built-in OpenCV **HOG** person detector — zero extra install, runs on
