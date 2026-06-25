@@ -13,10 +13,15 @@ height = 720
 fps    = 30.0
 
 [detect]
-backend  = "yolo"       # "yolo" (GPU, accurate), "hog" (CPU, built-in), "synthetic"
-model    = "yolov8n.pt" # yolo weights; larger = more accurate, needs more GPU
+# CPU-only machine (no NVIDIA GPU): "hog" is the zero-install built-in detector.
+# "yolo" still runs on CPU and is more accurate, but pulls in torch and is slower
+# per frame — pair it with scale_width to stay real-time. "synthetic" = sim only.
+backend  = "hog"        # "hog" (CPU built-in) | "yolo" (CPU/GPU) | "synthetic"
+model    = "yolov8n.pt" # yolo weights (yolo backend); "n" = smallest/fastest
 min_score = 0.4
 classes  = [0]          # COCO class ids to track (0 = person)
+scale_width = 640       # detect on a frame downscaled to this width (0 = full res).
+                        # Biggest CPU speedup; 640 is plenty to locate a person.
 
 [track]
 aim_x       = 0.5       # desired subject position across the frame (0..1)

@@ -27,6 +27,11 @@ class Box:
     def area(self) -> float:
         return self.w * self.h
 
+    def scaled(self, sx: float, sy: float) -> "Box":
+        """Return this box scaled by (sx, sy) — used to map detections from a
+        downscaled detection frame back to full-resolution coordinates."""
+        return Box(self.x * sx, self.y * sy, self.w * sx, self.h * sy, self.score)
+
 
 @dataclass(frozen=True)
 class FrameError:

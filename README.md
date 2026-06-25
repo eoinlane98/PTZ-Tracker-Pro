@@ -36,9 +36,17 @@ centers it (the `#` marker walks toward the center `|`).
 ```bash
 cp config.example.toml config.toml      # set camera host, capture device, detector
 pip install -e .                        # numpy, opencv-python, httpx
-pip install -e ".[yolo]"                # optional: YOLO detector (GPU recommended)
 python -m ptztrack run --config config.toml
 ```
+
+### Detector on a CPU-only machine (no NVIDIA GPU)
+
+Default is the built-in OpenCV **HOG** person detector — zero extra install, runs on
+CPU. For better accuracy you can still use **YOLO** on CPU (`pip install -e ".[yolo]"`,
+pulls in CPU torch); it's slower per frame, so keep `detect.scale_width` set. Detection
+runs on a frame downscaled to `scale_width` (default 640) and boxes are mapped back to
+full resolution — the biggest CPU speedup, with no loss in locating the subject's
+center. Detection needn't hit full FPS: the control loop holds between detections.
 
 ## AW protocol notes (verified against the Interface Specification)
 

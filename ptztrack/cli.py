@@ -41,16 +41,23 @@ def build_detector(cfg: Config):
     if b == "synthetic":
         from .detect.synthetic import ColorBlobDetector
 
-        return ColorBlobDetector()
-    if b == "hog":
+        det = ColorBlobDetector()
+    elif b == "hog":
         from .detect.hog import HOGDetector
 
-        return HOGDetector(cfg.detect.min_score)
-    if b == "yolo":
+        det = HOGDetector(cfg.detect.min_score)
+    elif b == "yolo":
         from .detect.yolo import YoloDetector
 
-        return YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes)
-    raise SystemExit(f"unknown detect.backend: {b!r}")
+        det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes)
+    else:
+        raise SystemExit(f"unknown detect.backend: {b!r}")
+
+    if cfg.detect.scale_width > 0:
+        from .detect.scale import ScalingDetector
+
+        det = ScalingDetector(det, cfg.detect.scale_width)
+    return det
 
 
 def _make_loop(cfg: Config) -> TrackingLoop:

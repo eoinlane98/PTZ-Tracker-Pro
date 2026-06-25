@@ -35,6 +35,7 @@ class DetectConfig:
     model: str = "yolov8n.pt"      # yolo weights (yolo backend)
     min_score: float = 0.4
     classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
+    scale_width: int = 0           # detect on a frame downscaled to this width (0=off)
 
 
 @dataclass
