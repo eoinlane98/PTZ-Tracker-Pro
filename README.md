@@ -1,4 +1,4 @@
-# ptztrack
+# PTZ Tracker Pro
 
 Auto-tracking for Panasonic AW-series PTZ cameras (built against the **AW-UE150**;
 the AW HTTP protocol is shared across AW-HE/UE models). It keeps a subject centered
