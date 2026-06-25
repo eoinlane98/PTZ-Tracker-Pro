@@ -12,9 +12,9 @@ PID controller → pan/tilt/zoom speed commands** back to the camera.
 **Tracking real footage — before → after** (left: raw clip; right: the live tracker
 overlay with detection box, aim reticle, framing guide, and pan/tilt/zoom meters):
 
-Presenter walking a stage:
+Keynote speaker walking across a stage (static wide shot):
 
-![Presenter on a stage, before and after tracking](docs/demos/stage_before_after.gif)
+![Keynote speaker on a stage, before and after tracking](docs/demos/stage_before_after.gif)
 
 Busy 4K desk close-up:
 
@@ -26,8 +26,8 @@ aim marker, velocity arrow, the zoom-to-size framing guide, and pan/tilt/zoom me
 ![Live tracker preview](docs/demos/preview_sim.gif)
 
 <sub>Stage clip: free stock footage from
-[Pexels](https://www.pexels.com/video/man-walking-at-a-conference-room-8716432/) (free
-for commercial use). Desk clip is the author's own. Regenerate with
+[Pexels](https://www.pexels.com/video/engaging-business-presentation-by-a-speaker-34917491/)
+(free for commercial use). Desk clip is the author's own. Regenerate with
 `python tools/make_demos.py --stage <clip> --desk <clip>`; static stills live in
 `docs/screenshots/` (`python tools/make_screenshots.py`).</sub>
 
@@ -126,7 +126,7 @@ Findings on free stock test clips (CPU, no GPU):
 
 | clip | yolov8n | yolov8s | yolov8m |
 |---|---|---|---|
-| single presenter on a conference stage | 100% @ 20 fps | 100% @ 9 fps | 100% @ 4 fps |
+| keynote speaker, static wide stage shot | 100% @ 18 fps | 100% @ 9 fps | 100% @ 4 fps |
 | busy 4K desk close-up | ~65% @ 15 fps | — | — |
 | (HOG, any real footage) | ~3% | | |
 
