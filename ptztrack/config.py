@@ -45,6 +45,15 @@ class TrackConfig:
     target_mode: str = "most_central"  # "largest" | "most_central" | "locked"
     lost_grace_s: float = 0.6      # keep last command this long after losing subject
     loop_hz: float = 20.0          # control loop rate (<= ~25 per AW 40ms gap)
+    # lead framing: shift the aim point this much per unit of subject velocity, so a
+    # walking subject gets room ahead of them. 0 disables (centered framing).
+    lead_gain: float = 0.0
+    vel_smoothing: float = 0.4     # velocity estimator responsiveness (0..1)
+    # manual override: auto-pause tracking when the camera is driven manually (RP150)
+    override_enabled: bool = False
+    override_cooldown_s: float = 3.0   # resume this long after manual input stops
+    override_poll_s: float = 0.25      # how often to query camera position (#PTD)
+    override_pos_threshold: float = 0.01  # min normalized move to count as manual
 
 
 @dataclass

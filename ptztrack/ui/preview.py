@@ -1,0 +1,76 @@
+"""Live preview overlay: draw the tracker's state on top of the video frame.
+
+Renders the target box, a center reticle, the (lead-shifted) aim point, a status
+banner (TRACKING / LOST / MANUAL / PAUSED), pan/tilt drive meters, and a velocity
+arrow. ``draw_overlay`` is a plain function that returns an annotated copy of the
+frame, so it works both for the live window and for rendering screenshots headlessly.
+"""
+
+from __future__ import annotations
+
+_GREEN = (40, 200, 40)
+_RED = (40, 40, 220)
+_YELLOW = (40, 200, 220)
+_WHITE = (240, 240, 240)
+_GRAY = (160, 160, 160)
+
+
+def _status(result) -> tuple[str, tuple[int, int, int]]:
+    if result.manual:
+        return "MANUAL (operator)", _YELLOW
+    if not result.found:
+        return "SUBJECT LOST", _RED
+    return "TRACKING", _GREEN
+
+
+def draw_overlay(frame, result, fps: float | None = None):
+    """Return an annotated copy of ``frame`` for the given :class:`StepResult`."""
+    import cv2
+
+    img = frame.copy()
+    h, w = img.shape[:2]
+
+    # center reticle (where we want the subject to end up is the aim marker below)
+    cx, cy = w // 2, h // 2
+    cv2.line(img, (cx - 16, cy), (cx + 16, cy), _GRAY, 1)
+    cv2.line(img, (cx, cy - 16), (cx, cy + 16), _GRAY, 1)
+
+    # aim point (shifts with lead framing)
+    ax, ay = int(result.aim[0] * w), int(result.aim[1] * h)
+    cv2.drawMarker(img, (ax, ay), _WHITE, cv2.MARKER_CROSS, 22, 1)
+
+    # target box + center, and a velocity arrow scaled up for visibility
+    if result.target is not None:
+        b = result.target
+        color = _YELLOW if result.manual else _GREEN
+        cv2.rectangle(img, (int(b.x), int(b.y)),
+                      (int(b.x + b.w), int(b.y + b.h)), color, 2)
+        tcx, tcy = int(b.cx), int(b.cy)
+        cv2.circle(img, (tcx, tcy), 4, color, -1)
+        vx, vy = result.velocity
+        cv2.arrowedLine(img, (tcx, tcy),
+                        (tcx + int(vx * w * 0.5), tcy + int(vy * h * 0.5)),
+                        color, 2, tipLength=0.3)
+
+    # status banner
+    text, color = _status(result)
+    cv2.rectangle(img, (0, 0), (w, 28), (0, 0, 0), -1)
+    label = text if fps is None else f"{text}    {fps:4.1f} fps"
+    cv2.putText(img, label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+    # pan/tilt drive meters along the bottom
+    _meter(cv2, img, "PAN", result.command.pan, 8, h - 30, w // 3)
+    _meter(cv2, img, "TILT", result.command.tilt, w // 3 + 24, h - 30, w // 3)
+    return img
+
+
+def _meter(cv2, img, label, value, x, y, width):
+    """A small signed bar meter centered at 0, range [-1, 1]."""
+    half = width // 2
+    cv2.rectangle(img, (x, y), (x + width, y + 12), (50, 50, 50), -1)
+    mid = x + half
+    cv2.line(img, (mid, y), (mid, y + 12), _GRAY, 1)
+    end = mid + int(max(-1.0, min(1.0, value)) * half)
+    cv2.rectangle(img, (mid, y + 2), (end, y + 10), _GREEN, -1)
+    cv2.putText(img, f"{label} {value:+.2f}", (x, y - 4),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.4, _WHITE, 1)

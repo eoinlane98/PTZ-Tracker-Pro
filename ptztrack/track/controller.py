@@ -60,6 +60,11 @@ class ControllerConfig:
     tilt_kp: float = 1.2
     tilt_ki: float = 0.0
     tilt_kd: float = 0.12
+    # velocity feedforward: drive proportional to the subject's measured speed so the
+    # camera speeds up/slows down with the presenter (cuts trailing lag, anticipates).
+    # Units: drive per (frame-fraction / second). 0 disables.
+    ff_pan: float = 0.0
+    ff_tilt: float = 0.0
     # optional zoom-to-size control (disabled when target_size <= 0)
     target_size: float = 0.0     # desired subject height as fraction of frame
     size_deadzone: float = 0.08
@@ -83,23 +88,31 @@ class TrackController:
         self._zoom.reset()
         self._last = PanTiltZoom(0.0, 0.0, 0.0)
 
-    def _axis(self, error: float, deadzone: float, pid: PID, dt: float,
-              max_drive: float) -> float:
+    def _feedback(self, error: float, deadzone: float, pid: PID, dt: float) -> float:
+        """PID feedback term, zeroed (and integral cleared) inside the dead-zone."""
         if abs(error) <= deadzone:
-            pid.reset()  # inside the dead-zone we hold still and clear integral
+            pid.reset()
             return 0.0
-        return _clamp(pid.step(error, dt), -max_drive, max_drive)
+        return pid.step(error, dt)
 
     def _slew(self, prev: float, target: float) -> float:
         step = _clamp(target - prev, -self.cfg.max_slew, self.cfg.max_slew)
         return prev + step
 
-    def update(self, err: FrameError, dt: float) -> PanTiltZoom:
+    def update(self, err: FrameError, dt: float,
+               vel: tuple[float, float] = (0.0, 0.0)) -> PanTiltZoom:
+        """Compute a drive command. ``vel`` = subject velocity in frame fractions/sec
+        (vx right+, vy down+); it feeds the velocity feedforward so the camera tracks
+        the presenter's pace, not just position."""
         cfg = self.cfg
-        pan = self._axis(err.ex, cfg.deadzone_x, self._pan, dt, cfg.max_pan)
-        tilt = self._axis(-err.ey, cfg.deadzone_y, self._tilt, dt, cfg.max_tilt)
-        # ey is +down; tilting "up" is positive, so invert: subject high in frame
-        # (ey < 0) -> tilt up (positive).
+        vx, vy = vel
+        # ey is +down; tilting "up" is positive, so the tilt axis uses -ey / -vy.
+        pan_fb = self._feedback(err.ex, cfg.deadzone_x, self._pan, dt)
+        tilt_fb = self._feedback(-err.ey, cfg.deadzone_y, self._tilt, dt)
+        # feedforward applies even inside the dead-zone, so a centered-but-moving
+        # subject keeps the camera gliding alongside instead of stalling then lurching.
+        pan = _clamp(pan_fb + cfg.ff_pan * vx, -cfg.max_pan, cfg.max_pan)
+        tilt = _clamp(tilt_fb + cfg.ff_tilt * (-vy), -cfg.max_tilt, cfg.max_tilt)
 
         zoom = 0.0
         if cfg.target_size > 0.0 and err.size > 0.0:

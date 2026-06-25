@@ -26,6 +26,24 @@ def test_pan_tilt_zoom_command_format():
     assert aw.zoom_command(-1.0) == "Z01"
 
 
+def test_parse_ptd_and_normalize():
+    # pTD<pan 4hex><tilt 4hex><zoom 3hex><focus 2hex><iris 2hex>; 8000 = center
+    pan, tilt = aw.parse_ptd("pTD8000800000000000")
+    assert (pan, tilt) == (0x8000, 0x8000)
+    assert aw.normalize_pt(pan, tilt) == (0.0, 0.0)
+    # a value right-of-center pans positive; full range maps within [-1, 1]
+    nx, ny = aw.normalize_pt(0xC000, 0x4000)
+    assert nx > 0 and ny < 0
+    assert -1.0 <= aw.normalize_pt(0x0000, 0xFFFF)[0] <= 1.0
+
+
+def test_parse_ptd_rejects_short_reply():
+    import pytest
+
+    with pytest.raises(ValueError):
+        aw.parse_ptd("pTD12")
+
+
 def test_url_encodes_hash_as_percent23():
     url = aw.ptz_url("192.168.0.10", "PTS5050")
     assert url == "http://192.168.0.10/cgi-bin/aw_ptz?cmd=%23PTS5050&res=1"

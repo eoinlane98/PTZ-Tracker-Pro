@@ -75,6 +75,28 @@ def cam_url(host: str, command: str, *, scheme: str = "http") -> str:
 # Convenience: the literal "all stop" body.
 STOP_BODY = pts_command(0.0, 0.0)  # "PTS5050"
 
+_PT_CENTER = 0x8000  # pan/tilt hex value at mechanical center
+
+
+def parse_ptd(response: str) -> tuple[int, int]:
+    """Parse a ``#PTD`` reply into raw (pan, tilt) ints (0..0xFFFF).
+
+    Reply format: ``pTD<pan:4hex><tilt:4hex><zoom:3hex><focus:2hex><iris:2hex>``.
+    Raises ValueError on a malformed reply.
+    """
+    body = response.strip()
+    if body[:3].lower() == "ptd":
+        body = body[3:]
+    if len(body) < 8:
+        raise ValueError(f"short PTD reply: {response!r}")
+    return int(body[0:4], 16), int(body[4:8], 16)
+
+
+def normalize_pt(pan_raw: int, tilt_raw: int) -> tuple[float, float]:
+    """Map raw 0..0xFFFF pan/tilt to [-1, 1] with 0 at center (0x8000)."""
+    return ((pan_raw - _PT_CENTER) / _PT_CENTER,
+            (tilt_raw - _PT_CENTER) / _PT_CENTER)
+
 
 @dataclass
 class AWClient:
@@ -99,7 +121,7 @@ class AWClient:
         self._client = None  # lazily created httpx.Client
 
     # -- transport (separated so tests can stub it) --------------------------
-    def _get(self, url: str) -> None:
+    def _get(self, url: str) -> str:
         import httpx  # local import: keeps the encoder importable without httpx
 
         if self._client is None:
@@ -107,7 +129,18 @@ class AWClient:
             self._client = httpx.Client(
                 timeout=self.timeout_s, headers={"Connection": "close"}
             )
-        self._client.get(url)
+        return self._client.get(url).text
+
+    def query_position(self) -> tuple[float, float] | None:
+        """Read the camera's current pan/tilt via ``#PTD``, normalized to [-1, 1].
+
+        Returns None on any error so a flaky query never crashes the loop.
+        """
+        try:
+            text = self._get(ptz_url(self.host, "PTD", scheme=self.scheme))
+            return normalize_pt(*parse_ptd(text))
+        except Exception:  # noqa: BLE001 — best-effort telemetry
+            return None
 
     def _respect_gap(self) -> None:
         wait = self.min_gap_s - (time.monotonic() - self._last_send)

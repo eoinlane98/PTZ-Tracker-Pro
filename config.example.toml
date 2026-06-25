@@ -29,6 +29,13 @@ aim_y       = 0.45      # slightly above center frames a standing person well
 target_mode = "most_central"  # "largest" | "most_central" | "locked"
 lost_grace_s = 0.6
 loop_hz     = 20.0      # control rate; keep <= ~25 (AW needs >=40ms between cmds)
+lead_gain     = 0.0     # >0 = lead framing: give the subject room in their travel dir
+vel_smoothing = 0.4     # subject-velocity estimator responsiveness (0..1)
+# Auto-pause auto-tracking when the camera is driven manually (AW-RP150 / web GUI).
+override_enabled       = false
+override_cooldown_s    = 3.0   # resume this long after manual input stops
+override_poll_s        = 0.25  # how often to poll camera position (#PTD)
+override_pos_threshold = 0.01  # min normalized move to count as manual
 
 [controller]
 deadzone_x = 0.06       # ignore offsets smaller than this (prevents jitter)
@@ -38,8 +45,10 @@ max_tilt   = 0.7
 max_slew   = 0.15       # max change per loop (smaller = smoother, slower)
 pan_kp     = 1.4
 pan_kd     = 0.15
+ff_pan     = 0.0        # velocity feedforward: pan speed scales with subject speed
 tilt_kp    = 1.2
 tilt_kd    = 0.12
+ff_tilt    = 0.0        # velocity feedforward for tilt
 # zoom-to-size (optional): set target_size > 0 to hold the subject at a
 # fraction of frame height by driving zoom.
 target_size = 0.0

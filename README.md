@@ -5,6 +5,32 @@ the AW HTTP protocol is shared across AW-HE/UE models). It keeps a subject cente
 in frame by closing a loop: **video → detect subject → measure offset from center →
 PID controller → pan/tilt/zoom speed commands** back to the camera.
 
+![Tracking with the live overlay](docs/screenshots/02-tracking.png)
+
+The live preview overlay: target box, center reticle, lead-shifted aim marker, the
+subject's velocity arrow, and pan/tilt drive meters.
+
+| Acquiring | Manual override |
+| --- | --- |
+| ![Acquiring the subject](docs/screenshots/01-acquiring.png) | ![Operator override](docs/screenshots/03-manual-override.png) |
+
+*(Rendered from the built-in simulator — `python tools/make_screenshots.py`.)*
+
+## Features
+
+- **Closed-loop PTZ tracking** — keeps the subject centered (or lead-framed) via PID
+  pan/tilt/zoom over the AW HTTP protocol.
+- **Speed-adaptive tracking** — velocity feedforward drives the camera faster as the
+  presenter speeds up and eases as they slow, instead of always lagging behind.
+- **Lead framing** — biases the aim point in the direction of travel so a walking
+  subject has room ahead of them (`track.lead_gain`).
+- **Manual-override auto-pause** — detects when the camera is driven from the AW-RP150
+  (or web GUI) by watching its reported position, and suspends tracking until manual
+  input stops (`track.override_enabled`). No fighting over the head.
+- **Live preview window** — `--preview`: overlay with target box, reticle, aim point,
+  velocity arrow, and pan/tilt meters. Hotkeys: `q` quit, `space`/`m` toggle pause.
+- **Runs with no hardware** — built-in closed-loop simulator for development/tuning.
+
 ## How it fits a real rig
 
 - **Control** is over the camera's IP/control LAN — the same network your web GUI and
@@ -45,9 +71,9 @@ Scene-tuned configs live in `presets/`. For a single presenter walking a stage:
 
 ```bash
 cp presets/stage_presenter.toml config.toml   # set camera.host + video.device
-python -m ptztrack run --config config.toml
+python -m ptztrack run --config config.toml --preview   # live overlay window
 # preview the tuning with no hardware:
-python -m ptztrack sim --config presets/stage_presenter.toml
+python -m ptztrack sim --config presets/stage_presenter.toml --preview
 ```
 
 This preset favors broadcast-smooth motion: pan carries a small integral term so the
@@ -87,10 +113,10 @@ proves the whole loop converges with no hardware.
 
 ## Roadmap
 
-- Manual-override integration (auto-pause when the RP150 sends manual moves).
-- Live preview window with the target box + center reticle.
 - RTSP / NDI video sources alongside the capture card.
-- Zoom-to-size framing and smoothing presets per scene.
+- Zoom-to-size framing (auto-zoom to hold a target subject height).
+- Re-ID so the lock survives the subject being fully occluded and reappearing.
+- On-camera verification + tuning of the manual-override position thresholds.
 
 ## Tests
 

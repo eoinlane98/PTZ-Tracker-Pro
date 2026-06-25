@@ -38,6 +38,15 @@ aim_y        = 0.42         # slightly high -> headroom for a standing presenter
 target_mode  = "largest"    # single on-stage subject = the biggest person box
 lost_grace_s = 1.0          # hold through brief occlusion (lectern) / a dropped frame
 loop_hz      = 20.0
+# Lead framing: give the presenter room ahead in their walking direction.
+lead_gain     = 0.15
+vel_smoothing = 0.5
+# Auto-pause when the operator drives the camera from the AW-RP150 (or web GUI):
+# tracking suspends while they move it and resumes a few seconds after they stop.
+override_enabled       = true
+override_cooldown_s    = 3.0
+override_poll_s        = 0.25
+override_pos_threshold = 0.01
 
 [controller]
 # Horizontal: do the work, but smoothly. The integral term removes the trailing
@@ -49,6 +58,7 @@ deadzone_x = 0.05
 pan_kp     = 1.3
 pan_ki     = 0.5
 pan_kd     = 0.25
+ff_pan     = 0.8           # velocity feedforward: pan faster as the presenter speeds up
 max_pan    = 0.85          # keep up with a brisk walk without whip-panning
 
 # Vertical: gentle. Wide dead-zone so normal walking doesn't bob the camera.
@@ -56,6 +66,7 @@ deadzone_y = 0.12
 tilt_kp    = 0.7
 tilt_ki    = 0.0
 tilt_kd    = 0.15
+ff_tilt    = 0.5           # velocity feedforward for tilt (gentle)
 max_tilt   = 0.35
 
 max_slew   = 0.12          # smooth acceleration/deceleration (lower = silkier)

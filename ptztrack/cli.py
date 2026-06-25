@@ -60,6 +60,22 @@ def build_detector(cfg: Config):
     return det
 
 
+def build_override(cfg: Config, camera):
+    """Build a manual-override monitor if enabled and the camera can report position."""
+    if not cfg.track.override_enabled:
+        return None
+    if not hasattr(camera, "query_position"):
+        return None  # e.g. mock camera — nothing to poll
+    from .track.override import OverrideMonitor
+
+    return OverrideMonitor(
+        camera.query_position,
+        cooldown_s=cfg.track.override_cooldown_s,
+        poll_s=cfg.track.override_poll_s,
+        pos_threshold=cfg.track.override_pos_threshold,
+    )
+
+
 def _make_loop(cfg: Config) -> TrackingLoop:
     camera = build_camera(cfg)
     source = build_source(cfg, camera)
@@ -69,7 +85,45 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         source, detector, controller, camera,
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
         target_mode=cfg.track.target_mode, lost_grace_s=cfg.track.lost_grace_s,
+        lead_gain=cfg.track.lead_gain, vel_smoothing=cfg.track.vel_smoothing,
+        override=build_override(cfg, camera),
     )
+
+
+def run_preview(loop: TrackingLoop, hz: float) -> None:
+    """Drive the loop with a live OpenCV preview. Hotkeys: q quit, space/m toggle pause."""
+    import time
+
+    import cv2
+
+    from .ui.preview import draw_overlay
+
+    period = 1.0 / hz if hz > 0 else 0.0
+    last = time.monotonic()
+    fps = 0.0
+    print("preview: [q] quit   [space]/[m] toggle auto-track pause")
+    try:
+        while True:
+            t0 = time.monotonic()
+            res = loop.run_once()
+            if res.frame is not None:
+                dt = t0 - last
+                last = t0
+                if dt > 0:
+                    fps = 0.9 * fps + 0.1 * (1.0 / dt)
+                cv2.imshow("PTZ Tracker Pro", draw_overlay(res.frame, res, fps))
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                if key in (ord(" "), ord("m")):
+                    loop.enabled = not loop.enabled
+            if period:
+                slack = period - (time.monotonic() - t0)
+                if slack > 0:
+                    time.sleep(slack)
+    finally:
+        loop.camera.stop()
+        cv2.destroyAllWindows()
 
 
 def cmd_sim(args) -> None:
@@ -91,6 +145,9 @@ def cmd_sim(args) -> None:
         print(f"offsetX={ex:+.3f} offsetY={ey:+.3f}  {bar}  "
               f"pan={res.command.pan:+.2f} tilt={res.command.tilt:+.2f}")
 
+    if getattr(args, "preview", False):
+        run_preview(loop, args.hz)
+        return
     print(f"Simulating closed-loop tracking ({fw}x{fh}). "
           f"offsetX should converge toward 0 as the camera centers the subject.\n")
     loop.run(hz=args.hz, max_steps=args.steps, on_step=on_step if args.verbose else None)
@@ -111,10 +168,14 @@ def _bar(ex: float, width: int = 21) -> str:
 def cmd_run(args) -> None:
     cfg = load(args.config)
     loop = _make_loop(cfg)
+    ovr = "on" if loop.override is not None else "off"
     print(f"Tracking with {cfg.camera.backend} camera, {cfg.video.source} video, "
-          f"{cfg.detect.backend} detector. Ctrl-C to stop.")
+          f"{cfg.detect.backend} detector (manual-override: {ovr}). Ctrl-C to stop.")
     try:
-        loop.run(hz=cfg.track.loop_hz)
+        if args.preview:
+            run_preview(loop, cfg.track.loop_hz)
+        else:
+            loop.run(hz=cfg.track.loop_hz)
     except KeyboardInterrupt:
         print("\nstopping…")
     finally:
@@ -130,11 +191,15 @@ def main(argv: list[str] | None = None) -> None:
     ps.add_argument("--config", help="optional TOML to seed controller gains")
     ps.add_argument("--steps", type=int, default=200, help="number of loop steps")
     ps.add_argument("--hz", type=float, default=30.0, help="loop rate")
+    ps.add_argument("--preview", action="store_true",
+                    help="show the simulator in a live preview window")
     ps.add_argument("--verbose", action="store_true", default=True)
     ps.set_defaults(func=cmd_sim)
 
     pr = sub.add_parser("run", help="track using a real camera + capture card")
     pr.add_argument("--config", default="config.toml", help="path to config.toml")
+    pr.add_argument("--preview", action="store_true",
+                    help="show a live preview window with overlay + hotkeys")
     pr.set_defaults(func=cmd_run)
 
     args = p.parse_args(argv)

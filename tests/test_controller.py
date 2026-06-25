@@ -37,6 +37,22 @@ def test_output_clamped_to_max_drive():
     assert cmd.pan <= 0.3 + 1e-9
 
 
+def test_velocity_feedforward_moves_even_when_centered():
+    # subject is centered (in the dead-zone) but moving right fast -> feedforward
+    # keeps the camera panning right to stay alongside, instead of stalling.
+    cfg = ControllerConfig(deadzone_x=0.1, ff_pan=0.6, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.0), dt=0.1, vel=(0.5, 0.0))
+    assert cmd.pan > 0.0
+
+
+def test_feedforward_zero_velocity_is_noop_in_deadzone():
+    cfg = ControllerConfig(deadzone_x=0.1, ff_pan=0.6)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.0), dt=0.1, vel=(0.0, 0.0))
+    assert cmd.pan == 0.0
+
+
 def test_slew_limits_rate_of_change():
     cfg = ControllerConfig(deadzone_x=0.0, max_slew=0.1, pan_kp=10.0, max_pan=1.0)
     c = TrackController(cfg)
