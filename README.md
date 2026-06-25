@@ -7,16 +7,29 @@ the AW HTTP protocol is shared across AW-HE/UE models). It keeps a subject cente
 in frame by closing a loop: **video → detect subject → measure offset from center →
 PID controller → pan/tilt/zoom speed commands** back to the camera.
 
-![Tracking with the live overlay](docs/screenshots/02-tracking.png)
+## Demos
 
-The live preview overlay: target box, center reticle, lead-shifted aim marker, the
-subject's velocity arrow, and pan/tilt drive meters.
+**Tracking real footage — before → after** (left: raw clip; right: the live tracker
+overlay with detection box, aim reticle, framing guide, and pan/tilt/zoom meters):
 
-| Acquiring | Manual override |
-| --- | --- |
-| ![Acquiring the subject](docs/screenshots/01-acquiring.png) | ![Operator override](docs/screenshots/03-manual-override.png) |
+Presenter walking a stage:
 
-*(Rendered from the built-in simulator — `python tools/make_screenshots.py`.)*
+![Presenter on a stage, before and after tracking](docs/demos/stage_before_after.gif)
+
+Busy 4K desk close-up:
+
+![Desk close-up clip, before and after tracking](docs/demos/desk_before_after.gif)
+
+**Live preview overlay** (built-in simulator — target box, center reticle, lead-shifted
+aim marker, velocity arrow, the zoom-to-size framing guide, and pan/tilt/zoom meters):
+
+![Live tracker preview](docs/demos/preview_sim.gif)
+
+<sub>Stage clip: free stock footage from
+[Pexels](https://www.pexels.com/video/man-walking-at-a-conference-room-8716432/) (free
+for commercial use). Desk clip is the author's own. Regenerate with
+`python tools/make_demos.py --stage <clip> --desk <clip>`; static stills live in
+`docs/screenshots/` (`python tools/make_screenshots.py`).</sub>
 
 ## Features
 
