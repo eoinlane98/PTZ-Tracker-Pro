@@ -48,7 +48,10 @@ class TrackConfig:
     # lead framing: shift the aim point this much per unit of subject velocity, so a
     # walking subject gets room ahead of them. 0 disables (centered framing).
     lead_gain: float = 0.0
-    vel_smoothing: float = 0.4     # velocity estimator responsiveness (0..1)
+    # detection can run slower than the control loop; the filter predicts in between.
+    detect_hz: float = 0.0         # 0 = detect every control step
+    filter_alpha: float = 0.5      # box-smoothing position gain (0..1)
+    filter_beta: float = 0.2       # box-smoothing velocity gain
     # manual override: auto-pause tracking when the camera is driven manually (RP150)
     override_enabled: bool = False
     override_cooldown_s: float = 3.0   # resume this long after manual input stops

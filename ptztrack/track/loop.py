@@ -1,12 +1,14 @@
 """The tracking loop: wire a video source, detector, controller, and camera together.
 
-Each step: read a frame -> detect subjects -> pick/keep the target -> estimate its
-velocity -> bias the aim point for lead framing -> measure offset from the aim ->
-PID + velocity feedforward -> drive the camera. When the subject is lost we hold the
-last command briefly (grace), then slew to a stop. When a manual override is active
-(operator on the AW-RP150) we send nothing and let the human drive. ``run_once`` is a
-single deterministic step with an injectable clock, so timing is testable without
-real time.
+Each control step: read a frame, run detection *if due* (detection can run slower
+than the control loop), feed any detection into the alpha-beta filter, then take the
+filter's smoothed/predicted subject estimate, bias the aim for lead framing, and drive
+the camera (PID + velocity feedforward). Between detections the filter predicts the
+subject forward, so control stays smooth at full rate and brief occlusions are coasted
+through. A manual override (operator on the RP150) suspends driving entirely.
+
+``run_once`` is a single deterministic step with an injectable clock — testable with
+no camera, video, or wall clock.
 """
 
 from __future__ import annotations
@@ -16,8 +18,8 @@ from dataclasses import dataclass
 
 from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
+from .filter import AlphaBetaTracker
 from .select import keep_lock, pick_target
-from .velocity import VelocityEstimator
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -26,20 +28,22 @@ def _clamp(v: float, lo: float, hi: float) -> float:
 
 @dataclass
 class StepResult:
-    target: Box | None
+    target: Box | None          # smoothed/predicted subject box fed to the controller
     command: PanTiltZoom
-    found: bool
+    found: bool                 # do we currently have an active track?
     manual: bool = False
     frame: object = None
     velocity: tuple[float, float] = (0.0, 0.0)
     aim: tuple[float, float] = (0.5, 0.5)
+    detected: bool = False      # was a fresh detection made on this step?
 
 
 class TrackingLoop:
     def __init__(self, source, detector, controller: TrackController, camera, *,
                  aim_x: float = 0.5, aim_y: float = 0.45,
                  target_mode: str = "most_central", lost_grace_s: float = 0.6,
-                 lead_gain: float = 0.0, vel_smoothing: float = 0.4,
+                 lead_gain: float = 0.0, detect_hz: float = 0.0,
+                 filter_alpha: float = 0.5, filter_beta: float = 0.2,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
         self.detector = detector
@@ -50,13 +54,16 @@ class TrackingLoop:
         self.target_mode = target_mode
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
-        self.override = override          # OverrideMonitor | None
+        self.override = override
         self.clock = clock
-        self.enabled = True              # explicit pause (e.g. preview hotkey)
+        self.enabled = True
+        self._detect_period = 1.0 / detect_hz if detect_hz > 0 else 0.0
 
-        self.velocity = VelocityEstimator(vel_smoothing)
+        self.filter = AlphaBetaTracker(filter_alpha, filter_beta)
         self._locked: Box | None = None
         self._last_seen: float | None = None
+        self._last_detect_t: float | None = None
+        self._last_size: tuple[float, float, float] = (0.0, 0.0, 1.0)
         self._last_step: float | None = None
 
     def _select(self, boxes: list[Box], fw: int, fh: int) -> Box | None:
@@ -68,62 +75,70 @@ class TrackingLoop:
                            aim_x=self.aim_x, aim_y=self.aim_y)
 
     def _suspend(self) -> None:
-        """Clear control state so tracking resumes smoothly after a pause/override."""
         self.controller.reset()
-        self.velocity.reset()
+        self.filter.reset()
         self._locked = None
+
+    def _detection_due(self, now: float) -> bool:
+        return (self._detect_period <= 0.0 or self._last_detect_t is None
+                or (now - self._last_detect_t) >= self._detect_period)
 
     def run_once(self, now: float | None = None) -> StepResult:
         now = self.clock() if now is None else now
         dt = 0.0 if self._last_step is None else max(0.0, now - self._last_step)
         self._last_step = now
 
-        # manual-override detection (operator on the RP150) — poll on its own cadence
-        manual = False
-        if self.override is not None:
-            manual = self.override.observe(now, self.controller._last)
-
+        manual = self.override.observe(now, self.controller._last) if self.override else False
         frame = self.source.read()
-        boxes: list[Box] = [] if frame is None else self.detector.detect(frame)
         fw, fh = self.source.width, self.source.height
-        target = self._select(boxes, fw, fh)
 
-        # Suspended: a human is driving (override) or we're explicitly paused.
-        # Send nothing — fighting the operator is exactly what we must avoid.
+        # Run detection only when due (lets it run slower than the control loop).
+        detected: Box | None = None
+        if frame is not None and self._detection_due(now):
+            detected = self._select(self.detector.detect(frame), fw, fh)
+            if detected is not None:
+                dt_det = dt if self._last_detect_t is None else max(1e-3, now - self._last_detect_t)
+                self.filter.update(detected.cx / fw, detected.cy / fh, dt_det)
+                self._last_seen = now
+                self._last_size = (detected.w, detected.h, detected.score)
+                self._locked = detected
+            self._last_detect_t = now
+
+        # Suspended: human is driving (override) or explicitly paused — send nothing.
         if manual or not self.enabled:
             self._suspend()
-            return StepResult(target=target, command=PanTiltZoom(0.0, 0.0, 0.0),
-                              found=target is not None, manual=manual, frame=frame,
-                              aim=(self.aim_x, self.aim_y))
+            return StepResult(target=None, command=PanTiltZoom(0.0, 0.0, 0.0),
+                              found=False, manual=manual, frame=frame,
+                              aim=(self.aim_x, self.aim_y), detected=detected is not None)
 
-        vx = vy = 0.0
-        aim_x, aim_y = self.aim_x, self.aim_y
-        if target is not None:
-            self._locked = target
-            self._last_seen = now
-            vx, vy = self.velocity.update(target.cx / fw, target.cy / fh, now)
-            # lead framing: place the subject behind its direction of travel so there
-            # is room ahead (moving right -> sit left of center -> lower aim_x).
+        # Predict the estimate forward every control step (smooth between detections).
+        self.filter.predict(dt)
+        have_track = (
+            self.filter.initialized and self._last_seen is not None
+            and (now - self._last_seen) <= self.lost_grace_s
+        )
+
+        if have_track:
+            px, py = self.filter.estimate()
+            w, h, score = self._last_size
+            est = Box(px * fw - w / 2, py * fh - h / 2, w, h, score)
+            vx, vy = self.filter.velocity()
             aim_x = _clamp(self.aim_x - self.lead_gain * vx, 0.15, 0.85)
             aim_y = _clamp(self.aim_y - self.lead_gain * vy, 0.15, 0.85)
-            err = FrameError.from_box(target, fw, fh, aim_x, aim_y)
-            cmd = self.controller.update(err, dt, vel=(vx, vy))
-        else:
-            within_grace = (
-                self._last_seen is not None
-                and (now - self._last_seen) <= self.lost_grace_s
-            )
-            if within_grace:
-                cmd = self.controller._last
-            else:
-                cmd = self.controller.coast_to_stop()
-                self.velocity.reset()
-                self._locked = None
+            cmd = self.controller.update(
+                FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
+            self.camera.drive(cmd)
+            return StepResult(target=est, command=cmd, found=True, frame=frame,
+                              velocity=(vx, vy), aim=(aim_x, aim_y),
+                              detected=detected is not None)
 
+        # Lost beyond the grace window: coast to a stop and clear the track.
+        cmd = self.controller.coast_to_stop()
+        self.filter.reset()
+        self._locked = None
         self.camera.drive(cmd)
-        return StepResult(target=target, command=cmd, found=target is not None,
-                          manual=False, frame=frame, velocity=(vx, vy),
-                          aim=(aim_x, aim_y))
+        return StepResult(target=None, command=cmd, found=False, frame=frame,
+                          aim=(self.aim_x, self.aim_y), detected=detected is not None)
 
     def run(self, hz: float = 20.0, max_steps: int | None = None, on_step=None) -> None:
         period = 1.0 / hz if hz > 0 else 0.0

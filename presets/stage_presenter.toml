@@ -40,7 +40,12 @@ lost_grace_s = 1.0          # hold through brief occlusion (lectern) / a dropped
 loop_hz      = 20.0
 # Lead framing: give the presenter room ahead in their walking direction.
 lead_gain     = 0.15
-vel_smoothing = 0.5
+# Detection can run slower than the 20 Hz control loop on a CPU; the filter predicts
+# the presenter forward in between, so motion stays smooth and brief occlusions
+# (walking behind a lectern) are coasted through.
+detect_hz     = 12.0
+filter_alpha  = 0.5
+filter_beta   = 0.2
 # Auto-pause when the operator drives the camera from the AW-RP150 (or web GUI):
 # tracking suspends while they move it and resumes a few seconds after they stop.
 override_enabled       = true

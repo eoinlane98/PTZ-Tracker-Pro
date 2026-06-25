@@ -30,7 +30,10 @@ target_mode = "most_central"  # "largest" | "most_central" | "locked"
 lost_grace_s = 0.6
 loop_hz     = 20.0      # control rate; keep <= ~25 (AW needs >=40ms between cmds)
 lead_gain     = 0.0     # >0 = lead framing: give the subject room in their travel dir
-vel_smoothing = 0.4     # subject-velocity estimator responsiveness (0..1)
+detect_hz     = 0.0     # detection rate; 0 = every control step. Set < loop_hz on a
+                        # CPU detector — the filter predicts the subject in between.
+filter_alpha  = 0.5     # detection-box smoothing: position gain (0..1)
+filter_beta   = 0.2     # detection-box smoothing: velocity gain
 # Auto-pause auto-tracking when the camera is driven manually (AW-RP150 / web GUI).
 override_enabled       = false
 override_cooldown_s    = 3.0   # resume this long after manual input stops

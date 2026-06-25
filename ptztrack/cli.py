@@ -85,7 +85,8 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         source, detector, controller, camera,
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
         target_mode=cfg.track.target_mode, lost_grace_s=cfg.track.lost_grace_s,
-        lead_gain=cfg.track.lead_gain, vel_smoothing=cfg.track.vel_smoothing,
+        lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
+        filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
         override=build_override(cfg, camera),
     )
 
