@@ -27,9 +27,13 @@ height = 720
 fps    = 30.0
 
 [detect]
-backend     = "hog"         # CPU person detector (no GPU); try "yolo" for accuracy
-min_score   = 0.5           # a touch strict to reject weak audience detections
-classes     = [0]
+# YOLO is the right detector for real footage (HOG is a zero-install fallback only).
+# Needs: pip install -e ".[yolo]". yolov8n + the tracking zone holds a single presenter
+# 100% at ~17 fps on CPU — no bigger model needed (see README model comparison).
+backend     = "yolo"
+model       = "yolov8n.pt"  # smallest/fastest; bump to yolov8s/m only if recall drops
+min_score   = 0.4
+classes     = [0]           # COCO person
 scale_width = 640           # detect downscaled — plenty to find a presenter
 
 [track]
