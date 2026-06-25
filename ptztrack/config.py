@@ -1,0 +1,77 @@
+"""Configuration loading (TOML, stdlib only).
+
+A single ``config.toml`` describes the camera, the video source, the detector, and
+the controller gains. See ``config.example.toml`` for an annotated template.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+from .track.controller import ControllerConfig
+
+
+@dataclass
+class CameraConfig:
+    backend: str = "aw"            # "aw" (real AW-UE150) or "mock"
+    host: str = "192.168.0.10"     # camera IP (aw backend)
+    scheme: str = "http"
+
+
+@dataclass
+class VideoConfig:
+    source: str = "synthetic"      # "capture" | "file" | "synthetic"
+    device: str = "0"              # capture device index, or file path / stream URL
+    width: int = 1280
+    height: int = 720
+    fps: float = 30.0
+
+
+@dataclass
+class DetectConfig:
+    backend: str = "synthetic"     # "hog" | "yolo" | "synthetic"
+    model: str = "yolov8n.pt"      # yolo weights (yolo backend)
+    min_score: float = 0.4
+    classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
+
+
+@dataclass
+class TrackConfig:
+    aim_x: float = 0.5             # desired subject position (fraction of frame)
+    aim_y: float = 0.45            # slightly above center keeps a standing subject framed
+    target_mode: str = "most_central"  # "largest" | "most_central" | "locked"
+    lost_grace_s: float = 0.6      # keep last command this long after losing subject
+    loop_hz: float = 20.0          # control loop rate (<= ~25 per AW 40ms gap)
+
+
+@dataclass
+class Config:
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    video: VideoConfig = field(default_factory=VideoConfig)
+    detect: DetectConfig = field(default_factory=DetectConfig)
+    track: TrackConfig = field(default_factory=TrackConfig)
+    controller: ControllerConfig = field(default_factory=ControllerConfig)
+
+
+def _filter(cls, data: dict) -> dict:
+    """Keep only keys that are real fields of dataclass ``cls`` (ignore extras)."""
+    known = {f.name for f in fields(cls)}
+    return {k: v for k, v in data.items() if k in known}
+
+
+def load(path: str | Path) -> Config:
+    """Load a Config from a TOML file; unknown keys are ignored, missing use defaults."""
+    raw = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    return Config(
+        camera=CameraConfig(**_filter(CameraConfig, raw.get("camera", {}))),
+        video=VideoConfig(**_filter(VideoConfig, raw.get("video", {}))),
+        detect=DetectConfig(**_filter(DetectConfig, raw.get("detect", {}))),
+        track=TrackConfig(**_filter(TrackConfig, raw.get("track", {}))),
+        controller=ControllerConfig(**_filter(ControllerConfig, raw.get("controller", {}))),
+    )
+
+
+def to_dict(cfg: Config) -> dict:
+    return asdict(cfg)

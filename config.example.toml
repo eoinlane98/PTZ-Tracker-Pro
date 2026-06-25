@@ -1,0 +1,42 @@
+# ptztrack configuration. Copy to config.toml and edit.
+
+[camera]
+backend = "aw"          # "aw" = real AW-UE150 over HTTP; "mock" = simulated
+host    = "192.168.0.10" # camera IP on your control LAN
+scheme  = "http"
+
+[video]
+source = "capture"      # "capture" (SDI->capture card), "file", or "synthetic"
+device = "0"            # capture-card index, or a file path / RTSP URL
+width  = 1280
+height = 720
+fps    = 30.0
+
+[detect]
+backend  = "yolo"       # "yolo" (GPU, accurate), "hog" (CPU, built-in), "synthetic"
+model    = "yolov8n.pt" # yolo weights; larger = more accurate, needs more GPU
+min_score = 0.4
+classes  = [0]          # COCO class ids to track (0 = person)
+
+[track]
+aim_x       = 0.5       # desired subject position across the frame (0..1)
+aim_y       = 0.45      # slightly above center frames a standing person well
+target_mode = "most_central"  # "largest" | "most_central" | "locked"
+lost_grace_s = 0.6
+loop_hz     = 20.0      # control rate; keep <= ~25 (AW needs >=40ms between cmds)
+
+[controller]
+deadzone_x = 0.06       # ignore offsets smaller than this (prevents jitter)
+deadzone_y = 0.06
+max_pan    = 0.8        # cap drive (fraction of camera max speed)
+max_tilt   = 0.7
+max_slew   = 0.15       # max change per loop (smaller = smoother, slower)
+pan_kp     = 1.4
+pan_kd     = 0.15
+tilt_kp    = 1.2
+tilt_kd    = 0.12
+# zoom-to-size (optional): set target_size > 0 to hold the subject at a
+# fraction of frame height by driving zoom.
+target_size = 0.0
+zoom_kp     = 1.0
+max_zoom    = 0.5
