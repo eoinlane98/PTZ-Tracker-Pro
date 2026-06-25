@@ -1,5 +1,7 @@
 # PTZ Tracker Pro
 
+[![CI](https://github.com/eoinlane98/PTZ-Tracker-Pro/actions/workflows/ci.yml/badge.svg)](https://github.com/eoinlane98/PTZ-Tracker-Pro/actions/workflows/ci.yml)
+
 Auto-tracking for Panasonic AW-series PTZ cameras (built against the **AW-UE150**;
 the AW HTTP protocol is shared across AW-HE/UE models). It keeps a subject centered
 in frame by closing a loop: **video → detect subject → measure offset from center →
@@ -22,6 +24,9 @@ subject's velocity arrow, and pan/tilt drive meters.
   pan/tilt/zoom over the AW HTTP protocol.
 - **Speed-adaptive tracking** — velocity feedforward drives the camera faster as the
   presenter speeds up and eases as they slow, instead of always lagging behind.
+- **Smoothing + prediction** — an alpha-beta filter smooths jittery detection boxes and
+  predicts the subject between detections, so detection can run slower than the control
+  loop (CPU-friendly) and brief occlusions are coasted through (`track.detect_hz`).
 - **Lead framing** — biases the aim point in the direction of travel so a walking
   subject has room ahead of them (`track.lead_gain`).
 - **Manual-override auto-pause** — detects when the camera is driven from the AW-RP150
