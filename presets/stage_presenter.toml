@@ -76,5 +76,11 @@ max_tilt   = 0.35
 
 max_slew   = 0.12          # smooth acceleration/deceleration (lower = silkier)
 
-# Fixed framing for a stage shot — no auto-zoom.
-target_size = 0.0
+# Framing. Default is fixed zoom (target_size = 0) — many stage ops prefer a locked
+# shot. To keep the presenter a constant size as they move downstage/upstage, set
+# target_size to the desired fraction of frame height (e.g. 0.55); size_deadzone keeps
+# it from pumping on small changes.
+target_size   = 0.0
+size_deadzone = 0.08
+zoom_kp       = 1.0
+max_zoom      = 0.4

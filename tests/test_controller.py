@@ -53,6 +53,43 @@ def test_feedforward_zero_velocity_is_noop_in_deadzone():
     assert cmd.pan == 0.0
 
 
+def test_zoom_in_when_subject_too_small():
+    # subject height 0.30 of frame, want 0.50 -> zoom in (tele, positive)
+    cfg = ControllerConfig(target_size=0.50, size_deadzone=0.02, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.30), dt=0.1)
+    assert cmd.zoom > 0.0
+
+
+def test_zoom_out_when_subject_too_big():
+    cfg = ControllerConfig(target_size=0.50, size_deadzone=0.02, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.70), dt=0.1)
+    assert cmd.zoom < 0.0
+
+
+def test_zoom_holds_inside_size_deadzone():
+    cfg = ControllerConfig(target_size=0.50, size_deadzone=0.05, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.48), dt=0.1)
+    assert cmd.zoom == 0.0
+
+
+def test_zoom_disabled_when_target_size_zero():
+    cfg = ControllerConfig(target_size=0.0, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.20), dt=0.1)
+    assert cmd.zoom == 0.0
+
+
+def test_zoom_clamped_to_max():
+    cfg = ControllerConfig(target_size=0.9, size_deadzone=0.0, zoom_kp=10.0,
+                           max_zoom=0.3, max_slew=1.0)
+    c = TrackController(cfg)
+    cmd = c.update(FrameError(ex=0.0, ey=0.0, size=0.1), dt=0.1)
+    assert 0.0 < cmd.zoom <= 0.3 + 1e-9
+
+
 def test_slew_limits_rate_of_change():
     cfg = ControllerConfig(deadzone_x=0.0, max_slew=0.1, pan_kp=10.0, max_pan=1.0)
     c = TrackController(cfg)

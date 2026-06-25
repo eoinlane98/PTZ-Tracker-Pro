@@ -29,6 +29,9 @@ subject's velocity arrow, and pan/tilt drive meters.
   loop (CPU-friendly) and brief occlusions are coasted through (`track.detect_hz`).
 - **Lead framing** — biases the aim point in the direction of travel so a walking
   subject has room ahead of them (`track.lead_gain`).
+- **Zoom-to-size auto-zoom** — holds the subject at a constant fraction of frame height
+  by driving zoom, so framing stays consistent as they move toward/away from the camera
+  (`controller.target_size`; off by default). The preview draws the target-framing guide.
 - **Manual-override auto-pause** — detects when the camera is driven from the AW-RP150
   (or web GUI) by watching its reported position, and suspends tracking until manual
   input stops (`track.override_enabled`). No fighting over the head.
@@ -119,7 +122,6 @@ proves the whole loop converges with no hardware.
 ## Roadmap
 
 - RTSP / NDI video sources alongside the capture card.
-- Zoom-to-size framing (auto-zoom to hold a target subject height).
 - Re-ID so the lock survives the subject being fully occluded and reappearing.
 - On-camera verification + tuning of the manual-override position thresholds.
 

@@ -23,8 +23,12 @@ def _status(result) -> tuple[str, tuple[int, int, int]]:
     return "TRACKING", _GREEN
 
 
-def draw_overlay(frame, result, fps: float | None = None):
-    """Return an annotated copy of ``frame`` for the given :class:`StepResult`."""
+def draw_overlay(frame, result, fps: float | None = None, target_size: float = 0.0):
+    """Return an annotated copy of ``frame`` for the given :class:`StepResult`.
+
+    ``target_size`` (>0) draws the desired subject-height framing guide for the
+    zoom-to-size feature.
+    """
     import cv2
 
     img = frame.copy()
@@ -38,6 +42,14 @@ def draw_overlay(frame, result, fps: float | None = None):
     # aim point (shifts with lead framing)
     ax, ay = int(result.aim[0] * w), int(result.aim[1] * h)
     cv2.drawMarker(img, (ax, ay), _WHITE, cv2.MARKER_CROSS, 22, 1)
+
+    # zoom-to-size target framing guide: a dim box of the desired subject height,
+    # centered on the aim point. The tracker zooms to make the subject fill it.
+    if target_size > 0.0:
+        gh = int(target_size * h)
+        gw = int(gh * 0.5)
+        cv2.rectangle(img, (ax - gw // 2, ay - gh // 2),
+                      (ax + gw // 2, ay + gh // 2), _GRAY, 1)
 
     # target box + center, and a velocity arrow scaled up for visibility
     if result.target is not None:
@@ -58,9 +70,12 @@ def draw_overlay(frame, result, fps: float | None = None):
     label = text if fps is None else f"{text}    {fps:4.1f} fps"
     cv2.putText(img, label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-    # pan/tilt drive meters along the bottom
-    _meter(cv2, img, "PAN", result.command.pan, 8, h - 30, w // 3)
-    _meter(cv2, img, "TILT", result.command.tilt, w // 3 + 24, h - 30, w // 3)
+    # pan/tilt/zoom drive meters along the bottom
+    third = w // 3
+    mw = third - 24
+    _meter(cv2, img, "PAN", result.command.pan, 8, h - 30, mw)
+    _meter(cv2, img, "TILT", result.command.tilt, third + 8, h - 30, mw)
+    _meter(cv2, img, "ZOOM", result.command.zoom, 2 * third + 8, h - 30, mw)
     return img
 
 

@@ -52,8 +52,10 @@ ff_pan     = 0.0        # velocity feedforward: pan speed scales with subject sp
 tilt_kp    = 1.2
 tilt_kd    = 0.12
 ff_tilt    = 0.0        # velocity feedforward for tilt
-# zoom-to-size (optional): set target_size > 0 to hold the subject at a
-# fraction of frame height by driving zoom.
-target_size = 0.0
-zoom_kp     = 1.0
-max_zoom    = 0.5
+# Zoom-to-size (optional): hold the subject at a constant fraction of frame height
+# by driving zoom — keeps framing consistent as the presenter moves toward/away from
+# the camera. Set target_size > 0 to enable (e.g. 0.55 = subject fills ~55% of height).
+target_size  = 0.0      # 0 = off (fixed zoom); 0.4-0.6 = head-to-knees-ish framing
+size_deadzone = 0.08    # ignore size errors smaller than this (prevents zoom pumping)
+zoom_kp      = 1.0
+max_zoom     = 0.5      # cap zoom speed

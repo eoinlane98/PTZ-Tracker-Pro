@@ -102,6 +102,7 @@ def run_preview(loop: TrackingLoop, hz: float) -> None:
     period = 1.0 / hz if hz > 0 else 0.0
     last = time.monotonic()
     fps = 0.0
+    target_size = loop.controller.cfg.target_size
     print("preview: [q] quit   [space]/[m] toggle auto-track pause")
     try:
         while True:
@@ -112,7 +113,8 @@ def run_preview(loop: TrackingLoop, hz: float) -> None:
                 last = t0
                 if dt > 0:
                     fps = 0.9 * fps + 0.1 * (1.0 / dt)
-                cv2.imshow("PTZ Tracker Pro", draw_overlay(res.frame, res, fps))
+                cv2.imshow("PTZ Tracker Pro",
+                           draw_overlay(res.frame, res, fps, target_size))
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
@@ -136,15 +138,20 @@ def cmd_sim(args) -> None:
     loop = _make_loop(cfg)
     fw, fh = loop.source.width, loop.source.height
 
+    target_size = cfg.controller.target_size
+
     def on_step(res) -> None:
         if res.target is None:
             print("subject: (lost)            cmd: stop")
             return
         ex = (res.target.cx / fw - cfg.track.aim_x) * 2.0
         ey = (res.target.cy / fh - cfg.track.aim_y) * 2.0
-        bar = _bar(ex)
-        print(f"offsetX={ex:+.3f} offsetY={ey:+.3f}  {bar}  "
-              f"pan={res.command.pan:+.2f} tilt={res.command.tilt:+.2f}")
+        line = (f"offsetX={ex:+.3f} offsetY={ey:+.3f}  {_bar(ex)}  "
+                f"pan={res.command.pan:+.2f} tilt={res.command.tilt:+.2f}")
+        if target_size > 0.0:
+            size = res.target.h / fh
+            line += f"  size={size:.2f}->{target_size:.2f} zoom={res.command.zoom:+.2f}"
+        print(line)
 
     if getattr(args, "preview", False):
         run_preview(loop, args.hz)
