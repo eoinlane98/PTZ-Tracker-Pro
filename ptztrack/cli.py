@@ -173,6 +173,78 @@ def _bar(ex: float, width: int = 21) -> str:
     return "[" + "".join(cells) + "]"
 
 
+def cmd_eval(args) -> None:
+    """Run the real detector + tracker over a video file → annotated video + metrics.
+
+    Validates the detection half on real footage with no camera: detection runs every
+    frame, the tracker computes the PTZ commands it *would* send, and each frame is
+    annotated (box, reticle, drive meters) into an output video.
+    """
+    import time
+
+    import cv2
+
+    from .camera.mock import MockCamera
+    from .track.controller import TrackController
+    from .track.loop import TrackingLoop
+    from .ui.preview import draw_overlay
+    from .video.capture import OpenCVCapture
+    from .video.resize import ResizingSource
+
+    cfg = load(args.config) if args.config else Config()
+    if args.detector:
+        cfg.detect.backend = args.detector
+    if cfg.detect.scale_width == 0:
+        cfg.detect.scale_width = 640  # keep CPU detection real-time-ish
+
+    inner = OpenCVCapture(args.input)
+    fps = inner.fps or 24.0
+    source = ResizingSource(inner, args.work_width)
+    loop = TrackingLoop(
+        source, build_detector(cfg), TrackController(cfg.controller), MockCamera(),
+        aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, target_mode=cfg.track.target_mode,
+        lost_grace_s=cfg.track.lost_grace_s, lead_gain=cfg.track.lead_gain,
+        detect_hz=0.0,  # detect every frame to measure raw detection capability
+        filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
+    )
+    writer = cv2.VideoWriter(args.output, cv2.VideoWriter_fourcc(*"mp4v"), fps,
+                             (source.width, source.height))
+    print(f"eval: {args.input} ({source.width}x{source.height} @ {fps:g}fps) "
+          f"detector={cfg.detect.backend} -> {args.output}")
+
+    total = detected = found = 0
+    pans: list[float] = []
+    t0 = time.monotonic()
+    i = 0
+    while True:
+        res = loop.run_once(now=i / fps)
+        if res.frame is None:
+            break
+        writer.write(draw_overlay(res.frame, res, None, cfg.controller.target_size))
+        total += 1
+        detected += int(res.detected)
+        found += int(res.found)
+        pans.append(res.command.pan)
+        i += 1
+        if args.max_frames and i >= args.max_frames:
+            break
+    writer.release()
+    source.close()
+
+    elapsed = time.monotonic() - t0
+    jerk = max((abs(pans[k] - pans[k - 1]) for k in range(1, len(pans))), default=0.0)
+    print("\n--- eval metrics ---")
+    print(f"frames processed     : {total}")
+    print(f"detection rate       : {detected}/{total} "
+          f"({100 * detected / total:.0f}%)" if total else "n/a")
+    print(f"active-track rate     : {found}/{total} "
+          f"({100 * found / total:.0f}%)" if total else "n/a")
+    print(f"processing speed     : {total / elapsed:.1f} fps "
+          f"({elapsed:.1f}s for {total} frames)")
+    print(f"max pan jerk/frame    : {jerk:.3f}")
+    print(f"\nwrote annotated video: {args.output}")
+
+
 def cmd_run(args) -> None:
     cfg = load(args.config)
     loop = _make_loop(cfg)
@@ -209,6 +281,16 @@ def main(argv: list[str] | None = None) -> None:
     pr.add_argument("--preview", action="store_true",
                     help="show a live preview window with overlay + hotkeys")
     pr.set_defaults(func=cmd_run)
+
+    pe = sub.add_parser("eval", help="run detector+tracker over a video file (no camera)")
+    pe.add_argument("--input", required=True, help="input video file")
+    pe.add_argument("--output", default="eval_annotated.mp4", help="annotated output mp4")
+    pe.add_argument("--config", help="optional config.toml (detector, gains, framing)")
+    pe.add_argument("--detector", choices=["hog", "yolo"], help="override detect backend")
+    pe.add_argument("--work-width", type=int, default=1280,
+                    help="downscale frames to this width for processing/output")
+    pe.add_argument("--max-frames", type=int, default=0, help="stop after N frames (0=all)")
+    pe.set_defaults(func=cmd_eval)
 
     args = p.parse_args(argv)
     args.func(args)

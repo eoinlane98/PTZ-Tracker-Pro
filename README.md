@@ -89,6 +89,22 @@ camera doesn't trail a walking subject, tilt is gentle with a wide dead-zone (st
 height barely changes), moves are slew-limited, and `largest`-box selection keeps the
 lock on the on-stage presenter rather than a stray audience head.
 
+### Evaluate detection on a video file (no camera)
+
+Run the real detector + tracker over a recorded clip and get an annotated video plus
+metrics — the way to validate the **detection** half without hardware:
+
+```bash
+pip install -e ".[yolo]"     # YOLO strongly recommended over HOG for real footage
+python -m ptztrack eval --input clip.mov --output annotated.mp4 --detector yolo
+```
+
+It downscales (even 4K) to a working width, runs detection every frame, and reports
+detection rate, active-track rate (higher — the filter predicts through gaps),
+processing fps, and motion smoothness. On a 4K/24 test clip on a CPU, YOLOv8n scored
+~65% detection / ~73% track at ~15 fps, versus ~3% for HOG — so use YOLO for anything
+real; HOG is only a zero-install fallback.
+
 ### Detector on a CPU-only machine (no NVIDIA GPU)
 
 Default is the built-in OpenCV **HOG** person detector — zero extra install, runs on

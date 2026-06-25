@@ -25,6 +25,7 @@ class OpenCVCapture:
             raise RuntimeError(f"could not open video device/source: {device!r}")
         self._w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or width
         self._h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or height
+        self._fps = float(self._cap.get(cv2.CAP_PROP_FPS)) or fps
 
     @property
     def width(self) -> int:
@@ -33,6 +34,10 @@ class OpenCVCapture:
     @property
     def height(self) -> int:
         return self._h
+
+    @property
+    def fps(self) -> float:
+        return self._fps
 
     def read(self):
         ok, frame = self._cap.read()
