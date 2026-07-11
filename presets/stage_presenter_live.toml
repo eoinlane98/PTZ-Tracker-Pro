@@ -1,0 +1,78 @@
+# PTZ Tracker Pro — preset: single presenter, tuned on a REAL closed-loop camera.
+#
+# The stage_presenter preset was tuned in simulation / on recorded clips; on live
+# hardware it oscillated ("hunting"). This preset fixes that, verified on an AW-UE150
+# over RTSP (avg drive 0.66 -> 0.16, sign-flips 0, smooth hold on a centered subject):
+#   * feedforward OFF  — on a moving camera, ff read camera-induced apparent motion as
+#     subject velocity and drove harder -> overshoot -> oscillation.
+#   * integral OFF     — windup added overshoot.
+#   * detect EVERY frame + gentle speed/slew + wider deadzone.
+# Anti-distraction (background people stealing the lock): target_mode="largest" prefers
+# the closest/biggest person, and the ROI drops the top of frame where distant people are.
+#
+#   cp presets/stage_presenter_live.toml config.toml   # set camera.host + video.device
+#   python -m ptztrack run --config config.toml --preview
+#
+# Multi-camera on a CPU (no GPU): each YOLO detector is expensive, so 4-5 concurrent
+# starve each other. Use the 360p RTSP substream (…/stream_3) + detect.imgsz=384 to fit
+# more detectors on one machine (trades some accuracy for throughput).
+
+[camera]
+backend = "aw"
+host    = "192.168.0.10"   # <-- set per camera
+scheme  = "http"
+
+[video]
+source = "rtsp"            # network video (no capture card); needs PyAV: pip install -e ".[rtsp]"
+device = "rtsp://192.168.0.10/mediainput/h264/stream_1"   # stream_3 = 640x360 (cheaper, for multi-cam)
+width  = 1920
+height = 1080
+fps    = 30.0
+
+[detect]
+backend     = "yolo"       # HOG barely detects real people; YOLO is the real choice
+model       = "yolov8n.pt"
+min_score   = 0.4
+classes     = [0]
+scale_width = 0            # 0 = no pre-resize (let imgsz size it)
+imgsz       = 0            # 0 = YOLO default 640; set 384/320 to fit more detectors on a CPU
+
+[track]
+aim_x        = 0.5
+aim_y        = 0.45
+target_mode  = "largest"   # prefer the CLOSEST/biggest person -> your subject, not distant crew
+roi            = [0.0, 0.30, 1.0, 1.0]   # drop top 30% (distant background). Tune per camera framing.
+max_box_height = 0.0
+lost_grace_s = 1.0
+loop_hz      = 15.0
+lead_gain     = 0.0
+detect_hz     = 0.0        # detect EVERY control step — key stability fix (1 cam / strong CPU)
+filter_alpha  = 0.5
+filter_beta   = 0.1
+override_enabled       = false
+override_cooldown_s    = 3.0
+override_poll_s        = 0.25
+override_pos_threshold = 0.01
+
+[controller]
+# Stability-first gains (verified smooth on real hardware).
+deadzone_x = 0.10
+pan_kp     = 0.9
+pan_ki     = 0.0          # integral OFF (windup caused overshoot)
+pan_kd     = 0.08
+ff_pan     = 0.0          # feedforward OFF (main oscillation cause on a moving camera)
+max_pan    = 0.35
+
+deadzone_y = 0.12
+tilt_kp    = 0.7
+tilt_ki    = 0.0
+tilt_kd    = 0.08
+ff_tilt    = 0.0
+max_tilt   = 0.25
+
+max_slew   = 0.05
+
+target_size   = 0.0
+size_deadzone = 0.08
+zoom_kp       = 1.0
+max_zoom      = 0.4
