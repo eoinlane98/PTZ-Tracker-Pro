@@ -33,6 +33,11 @@ def build_source(cfg: Config, camera):
 
         return OpenCVCapture(cfg.video.device, cfg.video.width, cfg.video.height,
                              cfg.video.fps)
+    if s == "rtsp":
+        from .video.rtsp import PyAVCapture
+
+        return PyAVCapture(cfg.video.device, cfg.video.width, cfg.video.height,
+                           cfg.video.fps)
     raise SystemExit(f"unknown video.source: {s!r}")
 
 
@@ -49,7 +54,8 @@ def build_detector(cfg: Config):
     elif b == "yolo":
         from .detect.yolo import YoloDetector
 
-        det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes)
+        det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes,
+                           imgsz=cfg.detect.imgsz)
     else:
         raise SystemExit(f"unknown detect.backend: {b!r}")
 

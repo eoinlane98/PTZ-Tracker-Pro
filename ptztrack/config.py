@@ -22,8 +22,8 @@ class CameraConfig:
 
 @dataclass
 class VideoConfig:
-    source: str = "synthetic"      # "capture" | "file" | "synthetic"
-    device: str = "0"              # capture device index, or file path / stream URL
+    source: str = "synthetic"      # "capture" | "file" | "rtsp" | "synthetic"
+    device: str = "0"              # capture device index, file path, or rtsp:// URL
     width: int = 1280
     height: int = 720
     fps: float = 30.0
@@ -36,6 +36,8 @@ class DetectConfig:
     min_score: float = 0.4
     classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
     scale_width: int = 0           # detect on a frame downscaled to this width (0=off)
+    imgsz: int = 0                 # YOLO inference input size (0=default 640; smaller=faster,
+                                   # lower accuracy — lets more detectors share a CPU)
 
 
 @dataclass
