@@ -36,6 +36,7 @@ class DetectConfig:
     min_score: float = 0.4
     classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
     scale_width: int = 0           # detect on a frame downscaled to this width (0=off)
+    pose_model: str = "yolov8n-pose.pt"   # keypoint model (backend="pose")
     imgsz: int = 0                 # YOLO inference input size (0=default 640; smaller=faster,
                                    # lower accuracy — lets more detectors share a CPU)
 
@@ -49,6 +50,12 @@ class TrackConfig:
     # current size — so headroom stays correct as they walk closer/further or as
     # auto-zoom resizes them, which a fixed aim_y cannot do. 0 = off (use aim_y).
     headroom: float = 0.0
+    # Cowboy/waist framing: hold the shot from the top of the head down to a cut line on
+    # the body (0.42 = belly button), CROPPING the legs. Requires a pose detector: once
+    # the body is cropped the box no longer measures the person, so the head-to-shoulder
+    # distance is used as the scale instead. See track/framing.py.
+    cowboy: bool = False
+    cowboy_cut: float = 0.42
     target_mode: str = "most_central"  # "largest" | "most_central" | "locked" | "group"
     # "group": frame everyone on stage as a pair/ensemble (union box) rather than
     # centering one person and pushing the others out of frame. Subjects separated from

@@ -20,7 +20,7 @@ from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
 from .filter import AlphaBetaTracker
 from .limits import ramp_axis, soft_limit
-from . import reid
+from . import framing, reid
 from .select import filter_candidates, keep_lock, pick_target
 
 
@@ -59,6 +59,7 @@ class TrackingLoop:
                  limit_margin: float = 0.15,
                  limit_pan_rate: float = 0.6, limit_tilt_rate: float = 0.5,
                  zoom_limits: tuple[float, float] = (0.0, 1.0),
+                 cowboy: bool = False, cowboy_cut: float = framing.CUT_NAVEL,
                  reid_min_score: float = 0.55, reid_appearance_w: float = 0.65,
                  reid_search: float = 0.5,
                  read_position=None, read_zoom=None, limit_poll_s: float = 0.3,
@@ -112,6 +113,9 @@ class TrackingLoop:
         self.reid_min_score = reid_min_score
         self.reid_appearance_w = reid_appearance_w
         self.reid_search = reid_search
+        self.cowboy = cowboy          # frame head-to-cut (crops the body) rather than whole
+        self.cowboy_cut = cowboy_cut
+        self._shoulder_span: float | None = None   # scale ruler from the last detection
         self._lock_desc = None      # appearance of the person we were told to follow
         self.lock_score = 0.0       # confidence in the current match (for the UI)
 
@@ -235,6 +239,10 @@ class TrackingLoop:
             self._candidates = boxes
             detected = self._select(boxes, fw, fh, frame)
             if detected is not None:
+                if self.cowboy:
+                    span = framing.shoulder_span(detected, fh)
+                    if span is not None:
+                        self._shoulder_span = span
                 dt_det = dt if self._last_detect_t is None else max(1e-3, now - self._last_detect_t)
                 self.filter.update(detected.cx / fw, detected.cy / fh, dt_det)
                 self._last_seen = now
@@ -270,8 +278,13 @@ class TrackingLoop:
             base_y = (self.headroom + (h / fh) / 2.0) if self.headroom > 0.0 else self.aim_y
             aim_x = _clamp(self.aim_x - self.lead_gain * vx, 0.15, 0.85)
             aim_y = _clamp(base_y - self.lead_gain * vy, 0.15, 0.85)
-            cmd = self.controller.update(
-                FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
+            err = FrameError.from_box(est, fw, fh, aim_x, aim_y)
+            if self.cowboy and self._shoulder_span is not None:
+                # Zoom on the head-to-shoulder ruler, not box height: in a shot that crops
+                # the body the box bottom IS the frame edge, so box height measures the
+                # frame, not the person, and the zoom law would chase its own tail.
+                err = FrameError(err.ex, err.ey, self._shoulder_span)
+            cmd = self.controller.update(err, dt, vel=(vx, vy))
             # Headroom guard: never zoom further IN while the subject's head is riding the
             # top of frame. Tilt needs a dead-zone (without one it bobs on every step a
             # presenter takes), but zooming in grows the subject faster than that dead-zone

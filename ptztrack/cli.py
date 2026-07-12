@@ -56,6 +56,11 @@ def build_detector(cfg: Config):
 
         det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes,
                            imgsz=cfg.detect.imgsz)
+    elif b == "pose":
+        from .detect.pose import PoseDetector
+
+        det = PoseDetector(cfg.detect.pose_model, cfg.detect.min_score,
+                           imgsz=cfg.detect.imgsz)
     else:
         raise SystemExit(f"unknown detect.backend: {b!r}")
 
@@ -96,6 +101,7 @@ def _make_loop(cfg: Config) -> TrackingLoop:
     return TrackingLoop(
         source, detector, controller, camera,
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, headroom=cfg.track.headroom,
+        cowboy=cfg.track.cowboy, cowboy_cut=cfg.track.cowboy_cut,
         target_mode=cfg.track.target_mode, group_max_gap=cfg.track.group_max_gap,
         group_min_rel_size=cfg.track.group_min_rel_size,
         lost_grace_s=cfg.track.lost_grace_s,

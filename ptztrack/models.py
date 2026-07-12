@@ -14,6 +14,10 @@ class Box:
     w: float
     h: float
     score: float = 1.0
+    # COCO-17 pose keypoints as ((x, y, conf), ...) when a pose model produced this box.
+    # Needed for shots that CROP the body: once the legs are out of frame the box tells
+    # you nothing about how tall the person is, but the shoulders are still visible.
+    keypoints: tuple | None = None
 
     @property
     def cx(self) -> float:
@@ -30,7 +34,9 @@ class Box:
     def scaled(self, sx: float, sy: float) -> "Box":
         """Return this box scaled by (sx, sy) — used to map detections from a
         downscaled detection frame back to full-resolution coordinates."""
-        return Box(self.x * sx, self.y * sy, self.w * sx, self.h * sy, self.score)
+        kp = (tuple((k[0] * sx, k[1] * sy, k[2]) for k in self.keypoints)
+              if self.keypoints else None)
+        return Box(self.x * sx, self.y * sy, self.w * sx, self.h * sy, self.score, kp)
 
 
 @dataclass(frozen=True)

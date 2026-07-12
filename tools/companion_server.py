@@ -62,6 +62,7 @@ except ImportError:
     pass
 
 from ptztrack import config as cfgmod
+from ptztrack.track import framing
 from ptztrack.cli import _make_loop
 from ptztrack.models import PanTiltZoom
 from ptztrack.ui.preview import draw_overlay
@@ -116,8 +117,14 @@ PROFILES = {
               "size": 0.60, "headroom": 0.10},
     "CROWD": {"gap": 1.0, "min_rel": 0.30, "roi": [0.0, 0.04, 1.0, 1.0],
               "size": 0.75, "headroom": 0.10},
+    # Cowboy: top of head down to the belly button, a little headroom. CROPS the body, so
+    # it needs the pose detector — a box cannot measure a person whose legs are out of
+    # frame. Single subject by definition. size is derived from the cut, not set here.
+    "COWBOY": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
+               "size": None, "headroom": 0.08, "cut": framing.CUT_NAVEL,
+               "solo": True, "size_deadzone": 0.03},
 }
-PROFILE_ORDER = ["SOLO", "GROUP", "CROWD"]
+PROFILE_ORDER = ["SOLO", "GROUP", "CROWD", "COWBOY"]
 DEFAULT_PROFILE = "GROUP"
 
 ID_TO_HOST: dict = {}
@@ -261,20 +268,40 @@ def set_mode(h: str, name: str | None = None) -> str:
         return "unknown profile"
     p = PROFILES[name]
     lp = loops[h]
-    lp.target_mode = "group"
+    lp.target_mode = "largest" if p.get("solo") else "group"
     lp.group_max_gap = p["gap"]
     lp.group_min_rel_size = p["min_rel"]
     roi = tuple(p["roi"])
     lp.roi = None if roi == (0.0, 0.0, 1.0, 1.0) else roi
     lp.headroom = p["headroom"]
-    lp.controller.cfg.target_size = p["size"]
+    lp.controller.cfg.size_deadzone = p.get("size_deadzone", 0.06)
+
+    if p.get("cut"):
+        # Cowboy/waist shot: crops the body, so the box stops measuring the person. Swap in
+        # the pose detector and zoom on the head-to-shoulder ruler instead. Built lazily —
+        # cameras that never use this profile pay nothing for it.
+        if getattr(lp, "_pose_detector", None) is None:
+            from ptztrack.detect.pose import PoseDetector
+            print(f"cam {cid(h)} loading pose detector (first COWBOY use)…", flush=True)
+            lp._pose_detector = PoseDetector(POSE_MODEL, 0.4, imgsz=384)
+        lp._box_detector = getattr(lp, "_box_detector", None) or lp.detector
+        lp.detector = lp._pose_detector
+        lp.cowboy = True
+        lp.cowboy_cut = p["cut"]
+        lp.controller.cfg.target_size = framing.shoulder_target(p["headroom"], p["cut"])
+    else:
+        if getattr(lp, "_box_detector", None) is not None:
+            lp.detector = lp._box_detector
+        lp.cowboy = False
+        lp.controller.cfg.target_size = p["size"]
     lp.release_lock()                                 # a profile change drops any lock
     locked_on[h] = False
     cam_mode[h] = name
     _quiet_get(f"{COMPANION_URL}/set/custom-variable/cam{cid(h)}_mode?value={name}")
+    fill = (f"shoulders@{lp.controller.cfg.target_size:.3f} (cut={p['cut']})"
+            if p.get("cut") else f"fill={p['size']}")
     print(f"cam {cid(h)} -> profile {name} "
-          f"(gap={p['gap']} min_rel={p['min_rel']} roi_top={p['roi'][1]} "
-          f"fill={p['size']})", flush=True)
+          f"(gap={p['gap']} min_rel={p['min_rel']} roi_top={p['roi'][1]} {fill})", flush=True)
     return name
 
 
@@ -309,7 +336,7 @@ def _arm(h: str, quiet: bool = False) -> bool:
     return True
 
 
-def ensure_model(path: str, imgsz: int) -> str:
+def ensure_model(src: str, path: str, imgsz: int) -> str:
     """Export the ONNX model from the .pt weights if it is not there yet.
 
     The ONNX model is a build artifact, not source — it is 12MB of binary and is derived
@@ -318,17 +345,18 @@ def ensure_model(path: str, imgsz: int) -> str:
     """
     if os.path.exists(path):
         return path
-    print(f"{path} missing — exporting from yolov8n.pt (one-off, ~20s)…", flush=True)
+    print(f"{path} missing — exporting from {src} (one-off, ~20s)…", flush=True)
     try:
         from ultralytics import YOLO
-        YOLO("yolov8n.pt").export(format="onnx", imgsz=imgsz, verbose=False)
+        YOLO(src).export(format="onnx", imgsz=imgsz, verbose=False)
         return path
     except Exception as e:
-        print(f"  export failed ({e}); falling back to yolov8n.pt", flush=True)
-        return "yolov8n.pt"
+        print(f"  export failed ({e}); falling back to {src}", flush=True)
+        return src
 
 
-MODEL = ensure_model("yolov8n.onnx", 384)
+MODEL = ensure_model("yolov8n.pt", "yolov8n.onnx", 384)
+POSE_MODEL = ensure_model("yolov8n-pose.pt", "yolov8n-pose.onnx", 384)
 
 saved_homes = load_homes()
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
@@ -741,9 +769,10 @@ def follow_cam(h: str, x: float, y: float) -> str:
         # Frame them as an individual, not at the ensemble's size. A lone person held at
         # CROWD's target_size (0.75 of frame) is a punishingly tight shot with no room for
         # error — exactly how heads end up cropped.
-        solo = PROFILES["SOLO"]
-        lp.controller.cfg.target_size = solo["size"]
-        lp.headroom = solo["headroom"]
+        if not lp.cowboy:          # COWBOY already frames a single subject correctly
+            solo = PROFILES["SOLO"]
+            lp.controller.cfg.target_size = solo["size"]
+            lp.headroom = solo["headroom"]
         if cam_state[h] == "idle":
             _reset_loop(h)
             lp._locked = pick
