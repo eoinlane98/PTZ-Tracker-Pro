@@ -149,11 +149,19 @@ class AWClient:
         self._last_send = time.monotonic()
 
     def drive(self, cmd: PanTiltZoom) -> None:
-        """Send a pan/tilt (and zoom, if changed) drive command, rate-limited."""
+        """Send a pan/tilt (and zoom, if changed) drive command, rate-limited.
+
+        A pan/tilt **stop** is sent once and then never refreshed. The head is
+        last-command-wins, so periodically re-asserting ``PTS5050`` would brake a head
+        that a human is driving from an AW-RP150 — and it is pointless anyway, since the
+        camera is already stopped. Staying silent while we hold is what lets the
+        manual-override handover feel clean instead of fighting the operator.
+        """
         pts = pts_command(cmd.pan, cmd.tilt)
         now = time.monotonic()
         changed = pts != self._last_pts
-        stale = (now - self._last_change) >= self.refresh_s
+        holding = pts == pts_command(0.0, 0.0)
+        stale = (now - self._last_change) >= self.refresh_s and not holding
         if changed or stale:
             self._respect_gap()
             self._get(ptz_url(self.host, pts, scheme=self.scheme))
