@@ -261,7 +261,7 @@ def set_mode(h: str, name: str | None = None) -> str:
     lp.roi = None if roi == (0.0, 0.0, 1.0, 1.0) else roi
     lp.headroom = p["headroom"]
     lp.controller.cfg.target_size = p["size"]
-    lp._locked = None                                 # a profile change drops any lock
+    lp.release_lock()                                 # a profile change drops any lock
     locked_on[h] = False
     cam_mode[h] = name
     _quiet_get(f"{COMPANION_URL}/set/custom-variable/cam{cid(h)}_mode?value={name}")
@@ -699,8 +699,7 @@ def follow_cam(h: str, x: float, y: float) -> str:
 
     pick = min(cands, key=dist)
     with cam_lock[h]:
-        lp._locked = pick
-        lp.target_mode = "locked"
+        lp.lock_on(pick)          # re-id: captures their appearance on the next frame
         locked_on[h] = True
         # Frame them as an individual, not at the ensemble's size. A lone person held at
         # CROWD's target_size (0.75 of frame) is a punishingly tight shot with no room for
@@ -724,7 +723,7 @@ def auto_cam(h: str) -> str:
         return "offline"
     lp = loops[h]
     lp.target_mode = "group"
-    lp._locked = None
+    lp.release_lock()
     prof = PROFILES[cam_mode.get(h, DEFAULT_PROFILE)]
     lp.controller.cfg.target_size = prof["size"]
     lp.headroom = prof["headroom"]
