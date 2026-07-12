@@ -8,10 +8,10 @@
 #
 # Auto-start at login: System Settings > General > Login Items > "+" > add this file.
 #
-# The server listens on http://localhost:8000  — point your Companion buttons there.
+# The server listens on http://localhost:8765  — point your Companion buttons there.
 # Leave this Terminal window open while using the cameras; close it (or Ctrl-C) to stop.
 
 cd "$(dirname "$0")/.." || exit 1          # -> repo root (this script lives in tools/)
-echo "Starting PTZ Companion control server on http://localhost:8000"
+echo "Starting PTZ Companion control server on http://localhost:8765"
 echo "(arming cameras takes ~1 minute; keep this window open. Ctrl-C to stop.)"
 exec ./.venv312/bin/python tools/companion_server.py

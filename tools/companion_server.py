@@ -13,7 +13,7 @@ Endpoints (GET or POST). <id> is a camera's last IP octet (10/12/14/15/22) or in
     /status/<id>   -> "state=idle|tracking|homing"  (for per-button feedback polling)
 
 Companion (running on this Mac): Generic HTTP module -> a button per camera doing
-    GET http://localhost:8000/toggle/14   (etc.)
+    GET http://localhost:8765/toggle/14   (etc.)
 
 Run:  ./.venv312/bin/python tools/companion_server.py
 """
@@ -30,7 +30,7 @@ from ptztrack.cli import _make_loop
 from ptztrack.models import PanTiltZoom
 
 HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.14", "192.168.0.15", "192.168.0.22"]
-PORT = 8000
+PORT = 8765
 LOOP_HZ = 15.0
 
 ID_TO_HOST: dict = {}     # built after arming, from the cameras that actually came up
