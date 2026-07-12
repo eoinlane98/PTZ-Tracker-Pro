@@ -55,6 +55,11 @@ class TrackConfig:
     # the cluster by more than this fraction of frame width are left out (a lone crew
     # member at the edge can't drag the shot); >= 1.0 groups everything in the zone.
     group_max_gap: float = 0.5
+    # A subject must be at least this fraction of the biggest subject's height to join
+    # the group. People sharing a stage are at a similar depth and so look a similar
+    # size. LOWER it for a big ensemble: the back rows are genuinely further away and
+    # smaller, and a strict threshold would crop them out of their own group shot.
+    group_min_rel_size: float = 0.5
     # tracking zone: only track subjects whose center is inside this rectangle
     # (fractions of frame: x0, y0, x1, y1). Use it to exclude foreground audience /
     # off-stage areas. Full frame = no restriction.

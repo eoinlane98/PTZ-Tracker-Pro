@@ -93,11 +93,12 @@ def group_box(boxes: list[Box], frame_w: int, max_gap: float = 0.5,
 
 def pick_target(boxes: list[Box], frame_w: int, frame_h: int, *,
                 mode: str = "most_central", aim_x: float = 0.5,
-                aim_y: float = 0.5, group_max_gap: float = 0.5) -> Box | None:
+                aim_y: float = 0.5, group_max_gap: float = 0.5,
+                group_min_rel_size: float = 0.5) -> Box | None:
     if not boxes:
         return None
     if mode == "group":
-        return group_box(boxes, frame_w, group_max_gap)
+        return group_box(boxes, frame_w, group_max_gap, group_min_rel_size)
     if mode == "largest":
         return max(boxes, key=lambda b: b.area)
     # most_central (and the initial pick for locked)
