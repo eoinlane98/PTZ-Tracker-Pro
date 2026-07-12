@@ -23,6 +23,8 @@ import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 import threading
 import time
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from ptztrack import config as cfgmod
@@ -33,11 +35,33 @@ HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.14", "192.168.0.15", "192.16
 PORT = 8765
 LOOP_HZ = 15.0
 
+# Push state into Companion custom variables so buttons can color themselves.
+# Needs Companion's HTTP API enabled (Settings) and custom variables named cam<id>.
+COMPANION_URL = "http://localhost:8000"
+
 ID_TO_HOST: dict = {}     # built after arming, from the cameras that actually came up
 
 
 def cid(host: str) -> str:
     return host.split(".")[-1]
+
+
+def notify_companion(host: str, state: str) -> None:
+    """Fire-and-forget: set Companion custom variable cam<id> = state.
+
+    Silently ignored if Companion is closed or its HTTP API is off — feedback colors
+    are a nicety, they must never block or break tracking.
+    """
+    url = (f"{COMPANION_URL}/set/custom-variable/cam{cid(host)}"
+           f"?value={urllib.parse.quote(state)}")
+
+    def go():
+        try:
+            urllib.request.urlopen(url, timeout=1.5).read()
+        except Exception:
+            pass
+
+    threading.Thread(target=go, daemon=True).start()
 
 
 def make_cfg(host: str):
@@ -137,6 +161,7 @@ def _home_one(h: str) -> None:
             break
     cam.stop()
     cam_state[h] = "idle"
+    notify_companion(h, "idle")
     print(f"cam {cid(h)} homed -> idle", flush=True)
 
 
@@ -150,6 +175,7 @@ def start_cam(h: str) -> str:
         lp._last_seen = None
         lp.enabled = True
         cam_state[h] = "tracking"
+    notify_companion(h, "tracking")
     print(f"cam {cid(h)} -> tracking", flush=True)
     return "tracking"
 
@@ -159,6 +185,7 @@ def stop_cam(h: str) -> str:
         if cam_state[h] != "tracking":
             return cam_state[h]
         cam_state[h] = "homing"
+    notify_companion(h, "homing")
     time.sleep(0.2)
     loops[h].camera.stop()
     threading.Thread(target=_home_one, args=(h,), daemon=True).start()
@@ -211,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    for _h in loops:                       # initialise Companion's feedback variables
+        notify_companion(_h, "idle")
     print(f"READY — Companion HTTP control on 0.0.0.0:{PORT}", flush=True)
     print("  per-cam: /toggle/<id>  /start/<id>  /stop/<id>   (id = 10/12/14/15/22 or 1-5)", flush=True)
     print("  all:     /start  /stop        status: /status  /status/<id>", flush=True)
