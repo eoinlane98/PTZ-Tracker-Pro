@@ -69,6 +69,9 @@ class TrackConfig:
     pan_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
     tilt_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
     limit_margin: float = 0.15
+    # Zoom soft limits (normalized 0=wide .. 1=tele). Stops auto-zoom running to an
+    # unusable extreme if it ever locks onto the wrong thing. (0.0, 1.0) = no limit.
+    zoom_limits: list[float] = field(default_factory=lambda: [0.0, 1.0])
     limit_pan_rate: float = 0.6
     limit_tilt_rate: float = 0.5
     lost_grace_s: float = 0.6      # keep last command this long after losing subject
