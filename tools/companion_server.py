@@ -79,7 +79,13 @@ PREVIEW_FPS = 8
 HEALTH_PERIOD = 10.0      # seconds between health checks
 HEALTH_FAILS = 3          # consecutive failed position queries before we call it dead
 LOST_RETURN_S = 6.0       # subject gone this long -> drift back to the home shot and wait
-LOST_RETURN_SPEED = 0x08  # slow: a graceful drift back, not a snap
+LOST_RETURN_SPEED = 0x14  # graceful, but home in ~15s: 0x08 took a full minute, and the
+                          # camera would still be crawling back as the next speaker walked on
+# Resuming needs a REAL subject, sustained. Resuming on a single frame's detection makes
+# the camera flap: subject leaves -> we start drifting home -> one marginal detection ->
+# snap back to tracking -> nothing there -> drift home again. On air that is a camera
+# twitching. Require a selected target on this many consecutive steps (~0.5s).
+RESUME_HITS = 5
 
 # Soft limits, as a range around each camera's HOME shot. Anchoring to home is what
 # makes them meaningful: "don't wander more than this far from the shot I framed".
@@ -128,6 +134,7 @@ shot_idx: dict = {}       # host -> index of the shot we are currently on
 cam_mode: dict = {}       # host -> SOLO | GROUP | CROWD
 lost_since: dict = {}     # host -> when we last had the subject (None while we have them)
 returning: dict = {}      # host -> True while drifting home / parked waiting for them
+resume_hits: dict = {}    # host -> consecutive steps with a real target, while waiting
 _arm_lock = threading.Lock()
 
 
@@ -400,6 +407,7 @@ def _begin_return(h: str) -> None:
     lp = loops[h]
     lp.enabled = False
     returning[h] = True
+    resume_hits[h] = 0
     notify_companion(h, "waiting")
     tp, tt, tz = home[h]
     try:
@@ -420,6 +428,7 @@ def _resume_from_return(h: str) -> None:
     lp.enabled = True                 # its drive commands now override the recall
     returning[h] = False
     lost_since[h] = None
+    resume_hits[h] = 0
     notify_companion(h, "locked" if locked_on.get(h) else "tracking")
     print(f"cam {cid(h)} -> subject back, resuming", flush=True)
 
@@ -440,9 +449,15 @@ def _worker(h: str) -> None:
 
                 now = time.monotonic()
                 if returning.get(h):
-                    # parked (or heading) home — watch for the subject to come back
-                    if res.candidates:
-                        _resume_from_return(h)
+                    # Parked (or heading) home. Only come back for a subject the selector
+                    # actually picked (res.detected), and only once it has held for a few
+                    # frames — a single flickering detection is not someone walking back on.
+                    if res.detected:
+                        resume_hits[h] = resume_hits.get(h, 0) + 1
+                        if resume_hits[h] >= RESUME_HITS:
+                            _resume_from_return(h)
+                    else:
+                        resume_hits[h] = 0
                 elif not res.manual:
                     if res.found:
                         lost_since[h] = None
@@ -506,6 +521,7 @@ def _reset_loop(h: str) -> None:
     lp.enabled = True
     lost_since[h] = None
     returning[h] = False
+    resume_hits[h] = 0
 
 
 def start_cam(h: str) -> str:
