@@ -83,6 +83,27 @@ HEALTH_FAILS = 3          # consecutive failed position queries before we call i
 # makes them meaningful: "don't wander more than this far from the shot I framed".
 DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
 
+# Framing profiles — how much of the stage this camera is trying to hold.
+#
+# CROWD is not just "group with bigger numbers". A big ensemble breaks two assumptions
+# the small-group settings rely on:
+#   * the back rows are genuinely FURTHER AWAY, so they look smaller — a strict
+#     min_rel_size crops them out of their own group shot;
+#   * standing further back puts them HIGHER in frame, where the 30% top crop that
+#     usefully rejects background crew would now cut off half the group.
+# So CROWD relaxes both, and holds the group tighter in frame (higher target_size) so a
+# wide ensemble doesn't get zoomed into a small clump in the middle of a lot of nothing.
+PROFILES = {
+    "SOLO":  {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.30, 1.0, 1.0],
+              "size": 0.55, "headroom": 0.12},
+    "GROUP": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.30, 1.0, 1.0],
+              "size": 0.60, "headroom": 0.12},
+    "CROWD": {"gap": 1.0, "min_rel": 0.30, "roi": [0.0, 0.10, 1.0, 1.0],
+              "size": 0.75, "headroom": 0.10},
+}
+PROFILE_ORDER = ["SOLO", "GROUP", "CROWD"]
+DEFAULT_PROFILE = "GROUP"
+
 ID_TO_HOST: dict = {}
 cam_state: dict = {}      # host -> idle|tracking|manual|homing|offline
 cam_lock: dict = {}
@@ -94,6 +115,7 @@ auto_manual: dict = {}
 locked_on: dict = {}      # host -> True when following an operator-picked person
 shots: dict = {}          # host -> [ [pan,tilt,zoom] | None ] x3   (WIDE / MED / TIGHT)
 shot_idx: dict = {}       # host -> index of the shot we are currently on
+cam_mode: dict = {}       # host -> SOLO | GROUP | CROWD
 _arm_lock = threading.Lock()
 
 
@@ -192,6 +214,43 @@ def apply_limits(h: str) -> None:
     lp._limits_active = True
 
 
+def _quiet_get(url: str) -> None:
+    try:
+        urllib.request.urlopen(url, timeout=1.5).read()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- framing profile
+def set_mode(h: str, name: str | None = None) -> str:
+    """Set (or cycle) this camera's framing profile: SOLO / GROUP / CROWD."""
+    if h not in loops:
+        return "offline"
+    if name is None:                                  # cycle
+        cur = cam_mode.get(h, DEFAULT_PROFILE)
+        name = PROFILE_ORDER[(PROFILE_ORDER.index(cur) + 1) % len(PROFILE_ORDER)]
+    name = name.upper()
+    if name not in PROFILES:
+        return "unknown profile"
+    p = PROFILES[name]
+    lp = loops[h]
+    lp.target_mode = "group"
+    lp.group_max_gap = p["gap"]
+    lp.group_min_rel_size = p["min_rel"]
+    roi = tuple(p["roi"])
+    lp.roi = None if roi == (0.0, 0.0, 1.0, 1.0) else roi
+    lp.headroom = p["headroom"]
+    lp.controller.cfg.target_size = p["size"]
+    lp._locked = None                                 # a profile change drops any lock
+    locked_on[h] = False
+    cam_mode[h] = name
+    _quiet_get(f"{COMPANION_URL}/set/custom-variable/cam{cid(h)}_mode?value={name}")
+    print(f"cam {cid(h)} -> profile {name} "
+          f"(gap={p['gap']} min_rel={p['min_rel']} roi_top={p['roi'][1]} "
+          f"fill={p['size']})", flush=True)
+    return name
+
+
 def _arm(h: str, quiet: bool = False) -> bool:
     """Build (or rebuild) a camera's tracking loop. Returns True if it came up."""
     try:
@@ -218,6 +277,7 @@ def _arm(h: str, quiet: bool = False) -> bool:
     last_result[h] = None
     auto_manual[h] = False
     locked_on[h] = False
+    set_mode(h, cam_mode.get(h, DEFAULT_PROFILE))
     set_state(h, "idle")
     return True
 
@@ -227,6 +287,7 @@ limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in H
 _saved_shots = _load_json(SHOTS_FILE)
 shots = {h: (_saved_shots.get(h) or [None] * len(SHOT_NAMES)) for h in HOSTS}
 shot_idx = {h: None for h in HOSTS}
+cam_mode = {h: DEFAULT_PROFILE for h in HOSTS}
 
 print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
 for _h in HOSTS:
@@ -427,13 +488,6 @@ def push_shot_vars(h: str) -> None:
         url = f"{COMPANION_URL}/set/custom-variable/{var}?value={urllib.parse.quote(val)}"
         threading.Thread(
             target=lambda u=url: _quiet_get(u), daemon=True).start()
-
-
-def _quiet_get(url: str) -> None:
-    try:
-        urllib.request.urlopen(url, timeout=1.5).read()
-    except Exception:
-        pass
 
 
 def setshot_cam(h: str, n: int) -> str:
@@ -637,6 +691,8 @@ for (const c of cams) {
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
        <button onclick="fetch('/shot/${c}')" title="cycle WIDE -> MED -> TIGHT">Shot ▸</button>
+       <button onclick="fetch('/mode/${c}')" id="m${c}"
+               title="cycle framing: SOLO -> GROUP -> CROWD">GROUP ▸</button>
        <button onclick="fetch('/auto/${c}')">Auto</button>
        <button onclick="fetch('/take/${c}')">TAKE</button>
        <button onclick="if(confirm('Set CAM ${c} home to its current shot?'))
@@ -652,15 +708,34 @@ function follow(ev, c){
   const y = (ev.clientY - r.top) / r.height;
   fetch(`/follow/${c}?x=${x.toFixed(4)}&y=${y.toFixed(4)}`);
 }
+function reload(c){
+  const img = document.getElementById('img'+c);
+  if (img) img.src = `/preview/${c}?t=${Date.now()}`;
+}
+// An MJPEG <img> does not reconnect on its own: if the server restarts, the stream just
+// freezes and the tile shows a dead frame forever. Watch for the server going away and
+// re-open every stream when it comes back.
+for (const c of cams) {
+  const img = document.getElementById('img'+c);
+  if (img) img.onerror = () => setTimeout(() => reload(c), 2000);
+}
+let down = false;
 async function poll(){
   try{
     const t = await (await fetch('/status')).text();
+    if (down) { down = false; cams.forEach(reload); }
     for (const line of t.trim().split('\\n')) {
       const [id, st] = line.split(':');
       const el = document.getElementById('s'+id);
       if (el) { el.textContent = st; el.className = 'badge ' + st; }
     }
-  }catch(e){}
+    const m = await (await fetch('/modes')).text();
+    for (const line of m.trim().split('\\n')) {
+      const [id, md] = line.split(':');
+      const b = document.getElementById('m'+id);
+      if (b) b.textContent = md + ' ▸';
+    }
+  }catch(e){ down = true; }
   setTimeout(poll, 1000);
 }
 poll();
@@ -732,6 +807,10 @@ class Handler(BaseHTTPRequestHandler):
             h = ID_TO_HOST.get(arg or "")
             return self._mjpeg(h) if h else self._not_found()
 
+        if cmd == "modes":
+            return self._ok("\n".join(f"{cid(h)}:{cam_mode.get(h, DEFAULT_PROFILE)}"
+                                       for h in HOSTS))
+
         if cmd == "status":
             if arg:
                 h = ID_TO_HOST.get(arg)
@@ -747,6 +826,15 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._not_found()
             return self._ok(f"{arg}:{follow_cam(h, x, y)}")
+
+        if cmd == "mode":
+            name = parts[2] if len(parts) > 2 else None
+            if arg == "all":
+                return self._ok(" ".join(f"{cid(h)}:{set_mode(h, name)}" for h in HOSTS))
+            h = ID_TO_HOST.get(arg or "")
+            if not h:
+                return self._not_found()
+            return self._ok(f"{arg}:{set_mode(h, name)}")
 
         if cmd in ("shot", "setshot"):
             h = ID_TO_HOST.get(arg or "")
