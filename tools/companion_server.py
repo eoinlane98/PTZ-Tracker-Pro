@@ -697,10 +697,13 @@ for (const c of cams) {
        <button onclick="fetch('/take/${c}')">TAKE</button>
        <button onclick="if(confirm('Set CAM ${c} home to its current shot?'))
                         fetch('/sethome/${c}')">Set Home</button>
-       <button onclick="const n=prompt('Store current framing as which shot? 1=WIDE 2=MED 3=TIGHT');
-                        if(n) fetch(`/setshot/${c}/${n}`)">Set Shot</button>
+       <button onclick="setShot('${c}')">Set Shot</button>
      </div>
    </div>`);
+}
+function setShot(c){
+  const n = prompt('Store current framing as which shot?  1=WIDE  2=MED  3=TIGHT');
+  if (n) fetch('/setshot/' + c + '/' + n);
 }
 function follow(ev, c){
   const r = ev.target.getBoundingClientRect();
