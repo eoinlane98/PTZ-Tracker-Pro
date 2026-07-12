@@ -221,6 +221,13 @@ class TrackingLoop:
             aim_y = _clamp(base_y - self.lead_gain * vy, 0.15, 0.85)
             cmd = self.controller.update(
                 FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
+            # Headroom guard: never zoom further IN while the subject's head is riding the
+            # top of frame. Tilt needs a dead-zone (without one it bobs on every step a
+            # presenter takes), but zooming in grows the subject faster than that dead-zone
+            # lets tilt respond — so the head climbs out of frame and gets cropped. Holding
+            # the zoom lets tilt catch up. A slightly loose shot always beats a cropped head.
+            if self.headroom > 0.0 and cmd.zoom > 0.0 and (est.y / fh) < self.headroom * 0.6:
+                cmd = PanTiltZoom(cmd.pan, cmd.tilt, 0.0)
             cmd = self._drive(cmd, dt)
             return StepResult(target=est, command=cmd, found=True, frame=frame,
                               velocity=(vx, vy), aim=(aim_x, aim_y),

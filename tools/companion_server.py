@@ -85,6 +85,14 @@ DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
 
 # Framing profiles — how much of the stage this camera is trying to hold.
 #
+# The ROI top-crop is deliberately SMALL. A big top-crop (0.30) rejects background crew
+# nicely for one particular framing — and then silently breaks tracking the moment the
+# framing changes: go wider, tilt up, or recall a different shot and the subjects rise
+# above the line and vanish from the tracker ("SUBJECT LOST" on a stage full of people).
+# Bystander rejection is min_rel_size's job, not geometry's: size is what separates a
+# distant crew member from a presenter who is simply far away. The crop now only trims
+# ceiling/truss.
+#
 # CROWD is not just "group with bigger numbers". A big ensemble breaks two assumptions
 # the small-group settings rely on:
 #   * the back rows are genuinely FURTHER AWAY, so they look smaller — a strict
@@ -94,11 +102,11 @@ DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
 # So CROWD relaxes both, and holds the group tighter in frame (higher target_size) so a
 # wide ensemble doesn't get zoomed into a small clump in the middle of a lot of nothing.
 PROFILES = {
-    "SOLO":  {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.30, 1.0, 1.0],
-              "size": 0.55, "headroom": 0.12},
-    "GROUP": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.30, 1.0, 1.0],
-              "size": 0.60, "headroom": 0.12},
-    "CROWD": {"gap": 1.0, "min_rel": 0.30, "roi": [0.0, 0.10, 1.0, 1.0],
+    "SOLO":  {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
+              "size": 0.55, "headroom": 0.10},
+    "GROUP": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
+              "size": 0.60, "headroom": 0.10},
+    "CROWD": {"gap": 1.0, "min_rel": 0.30, "roi": [0.0, 0.04, 1.0, 1.0],
               "size": 0.75, "headroom": 0.10},
 }
 PROFILE_ORDER = ["SOLO", "GROUP", "CROWD"]
@@ -191,13 +199,19 @@ def make_cfg(host: str):
     c.track.override_cooldown_s = 3.0
     c.track.override_poll_s = 0.15
     c.track.override_pos_threshold = 0.01
-    c.controller.deadzone_x, c.controller.deadzone_y = 0.10, 0.12
-    c.controller.max_pan, c.controller.max_tilt, c.controller.max_slew = 0.35, 0.25, 0.05
+    # deadzone_y must be well UNDER the headroom we hold: it is in ey units (= 2x frame
+    # fraction), so 0.12 allowed the subject 6% of frame height of drift — most of the
+    # headroom budget. Heads got cropped. 0.05 = 2.5% of frame.
+    c.controller.deadzone_x, c.controller.deadzone_y = 0.10, 0.05
+    c.controller.max_pan, c.controller.max_tilt, c.controller.max_slew = 0.35, 0.30, 0.05
     c.controller.pan_kp, c.controller.pan_ki, c.controller.pan_kd = 0.9, 0.0, 0.08
-    c.controller.tilt_kp, c.controller.tilt_ki, c.controller.tilt_kd = 0.7, 0.0, 0.08
+    c.controller.tilt_kp, c.controller.tilt_ki, c.controller.tilt_kd = 0.9, 0.0, 0.08
     c.controller.ff_pan, c.controller.ff_tilt = 0.0, 0.0
     c.controller.target_size = 0.60
-    c.controller.size_deadzone = 0.10
+    # size_deadzone gates the zoom. At 0.10 a subject could settle at 0.45 of frame when
+    # the target is 0.55 — a noticeably loose shot. Tighter, so individual framing actually
+    # lands where it is aimed. (The headroom guard stops this from cropping heads.)
+    c.controller.size_deadzone = 0.06
     c.controller.zoom_kp = 0.7
     c.controller.max_zoom = 0.20
     return c
@@ -631,6 +645,12 @@ def follow_cam(h: str, x: float, y: float) -> str:
         lp._locked = pick
         lp.target_mode = "locked"
         locked_on[h] = True
+        # Frame them as an individual, not at the ensemble's size. A lone person held at
+        # CROWD's target_size (0.75 of frame) is a punishingly tight shot with no room for
+        # error — exactly how heads end up cropped.
+        solo = PROFILES["SOLO"]
+        lp.controller.cfg.target_size = solo["size"]
+        lp.headroom = solo["headroom"]
         if cam_state[h] == "idle":
             _reset_loop(h)
             lp._locked = pick
@@ -648,6 +668,9 @@ def auto_cam(h: str) -> str:
     lp = loops[h]
     lp.target_mode = "group"
     lp._locked = None
+    prof = PROFILES[cam_mode.get(h, DEFAULT_PROFILE)]
+    lp.controller.cfg.target_size = prof["size"]
+    lp.headroom = prof["headroom"]
     if locked_on.get(h):
         print(f"cam {cid(h)} -> AUTO (lock released)", flush=True)
     locked_on[h] = False
