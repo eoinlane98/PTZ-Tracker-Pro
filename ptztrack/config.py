@@ -44,6 +44,11 @@ class DetectConfig:
 class TrackConfig:
     aim_x: float = 0.5             # desired subject position (fraction of frame)
     aim_y: float = 0.45            # slightly above center keeps a standing subject framed
+    # Headroom: hold the space above the subject's head at this fraction of frame
+    # height. When > 0 it *replaces* aim_y, deriving the aim point from the subject's
+    # current size — so headroom stays correct as they walk closer/further or as
+    # auto-zoom resizes them, which a fixed aim_y cannot do. 0 = off (use aim_y).
+    headroom: float = 0.0
     target_mode: str = "most_central"  # "largest" | "most_central" | "locked" | "group"
     # "group": frame everyone on stage as a pair/ensemble (union box) rather than
     # centering one person and pushing the others out of frame. Subjects separated from

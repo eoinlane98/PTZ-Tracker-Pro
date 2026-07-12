@@ -41,7 +41,7 @@ class StepResult:
 
 class TrackingLoop:
     def __init__(self, source, detector, controller: TrackController, camera, *,
-                 aim_x: float = 0.5, aim_y: float = 0.45,
+                 aim_x: float = 0.5, aim_y: float = 0.45, headroom: float = 0.0,
                  target_mode: str = "most_central", group_max_gap: float = 0.5,
                  lost_grace_s: float = 0.6,
                  lead_gain: float = 0.0, detect_hz: float = 0.0,
@@ -61,6 +61,7 @@ class TrackingLoop:
         self.aim_y = aim_y
         self.target_mode = target_mode
         self.group_max_gap = group_max_gap
+        self.headroom = headroom
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
         self.roi = roi
@@ -158,8 +159,14 @@ class TrackingLoop:
             w, h, score = self._last_size
             est = Box(px * fw - w / 2, py * fh - h / 2, w, h, score)
             vx, vy = self.filter.velocity()
+            # Headroom mode: put the subject's HEAD a fixed distance below the top of
+            # frame, so the aim point follows their size. A fixed aim_y centres the
+            # *box*, so headroom drifts as the subject grows or shrinks (walking
+            # downstage, or auto-zoom resizing them); deriving it from the box height
+            # holds the gap above their head constant.
+            base_y = (self.headroom + (h / fh) / 2.0) if self.headroom > 0.0 else self.aim_y
             aim_x = _clamp(self.aim_x - self.lead_gain * vx, 0.15, 0.85)
-            aim_y = _clamp(self.aim_y - self.lead_gain * vy, 0.15, 0.85)
+            aim_y = _clamp(base_y - self.lead_gain * vy, 0.15, 0.85)
             cmd = self.controller.update(
                 FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
             cmd = self._drive(cmd, dt)

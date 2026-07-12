@@ -90,9 +90,15 @@ def set_state(host: str, state: str) -> None:
 
 # ---------------------------------------------------------------- home positions
 def load_homes() -> dict:
+    """host -> (pan, tilt, zoom). Older files stored only (pan, tilt); zoom becomes None."""
     try:
         with open(HOMES_FILE) as f:
-            return {k: tuple(v) for k, v in json.load(f).items()}
+            out = {}
+            for k, v in json.load(f).items():
+                pan, tilt = v[0], v[1]
+                zoom = v[2] if len(v) > 2 else None
+                out[k] = (pan, tilt, zoom)
+            return out
     except Exception:
         return {}
 
@@ -119,6 +125,9 @@ def make_cfg(host: str):
     c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
     c.track.group_max_gap = 0.5      # a lone crew member off to the side is excluded
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
+    # Headroom: hold a constant gap above the subject's head. Derived from their current
+    # size, so it stays right as they move downstage or as auto-zoom resizes them.
+    c.track.headroom = 0.12
     c.track.filter_alpha, c.track.filter_beta = 0.5, 0.1
     c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 0.0
     # AW-RP150 coexistence: pause tracking while the operator drives the panel.
@@ -131,6 +140,14 @@ def make_cfg(host: str):
     c.controller.pan_kp, c.controller.pan_ki, c.controller.pan_kd = 0.9, 0.0, 0.08
     c.controller.tilt_kp, c.controller.tilt_ki, c.controller.tilt_kd = 0.7, 0.0, 0.08
     c.controller.ff_pan, c.controller.ff_tilt = 0.0, 0.0
+    # Zoom-to-fit: hold the subject/group at this fraction of frame. FrameError.size is
+    # max(height, width) fraction, so a pair standing APART (a wide, short box) correctly
+    # reads as "doesn't fit" and the shot widens to hold them both. Safe to leave on now
+    # that homing restores zoom. Gentle gain + a generous dead-zone so it can't pump.
+    c.controller.target_size = 0.60
+    c.controller.size_deadzone = 0.10
+    c.controller.zoom_kp = 0.7
+    c.controller.max_zoom = 0.20
     return c
 
 
@@ -149,7 +166,9 @@ for h in HOSTS:
         print(f"  cam {cid(h)} UNREACHABLE — skipping", flush=True)
         continue
     pos = lp.camera.query_position()
-    home[h] = saved_homes.get(h) or pos          # saved home wins; else where it sits now
+    zoom = lp.camera.query_zoom()
+    # saved home wins; else the shot it is sitting on right now (pan, tilt AND zoom)
+    home[h] = saved_homes.get(h) or (pos[0], pos[1], zoom)
     for _ in range(2):
         lp.run_once()
     lp.camera.stop()
@@ -200,7 +219,16 @@ for h in loops:
 # ---------------------------------------------------------------- actions
 def _home_one(h: str) -> None:
     cam = loops[h].camera
-    tp, tt = home[h]
+    tp, tt, tz = home[h]
+    # Restore the shot's focal length first — absolute recall, so it lands exactly.
+    # Auto-zoom moves the lens while tracking, so returning pan/tilt alone would put the
+    # camera back on the right subject at the wrong zoom, quietly wrecking the operator's
+    # framing. This is what makes zoom-to-fit safe to leave on.
+    if tz is not None:
+        try:
+            cam.recall_zoom(tz)
+        except Exception:
+            pass
     TOL = 0.006
 
     def spd(e):
@@ -284,14 +312,18 @@ def take_cam(h: str) -> str:
 
 
 def sethome_cam(h: str) -> str:
-    """Remember where the camera is pointing right now as its home/return position."""
-    pos = loops[h].camera.query_position()
+    """Remember the camera's current SHOT — pan, tilt and zoom — as its home."""
+    cam = loops[h].camera
+    pos = cam.query_position()
     if pos is None:
         return "error: no position"
-    home[h] = pos
+    zoom = cam.query_zoom()
+    home[h] = (pos[0], pos[1], zoom)
     save_homes()
-    print(f"cam {cid(h)} home set -> {tuple(round(v,3) for v in pos)}", flush=True)
-    return f"home={pos[0]:.3f},{pos[1]:.3f}"
+    z = f"{zoom:.3f}" if zoom is not None else "n/a"
+    print(f"cam {cid(h)} home set -> pan={pos[0]:.3f} tilt={pos[1]:.3f} zoom={z}",
+          flush=True)
+    return f"home={pos[0]:.3f},{pos[1]:.3f},z={z}"
 
 
 # ---------------------------------------------------------------- dashboard

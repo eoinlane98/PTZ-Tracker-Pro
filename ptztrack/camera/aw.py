@@ -98,6 +98,38 @@ def normalize_pt(pan_raw: int, tilt_raw: int) -> tuple[float, float]:
             (tilt_raw - _PT_CENTER) / _PT_CENTER)
 
 
+_ZOOM_WIDE = 0x555   # widest optical position
+_ZOOM_TELE = 0xFFF   # most telephoto
+
+
+def parse_gz(response: str) -> int:
+    """Parse a ``#GZ`` reply (``gz9C0``) into a raw zoom position (0x555..0xFFF)."""
+    body = response.strip()
+    if body[:2].lower() == "gz":
+        body = body[2:]
+    if not body:
+        raise ValueError(f"short GZ reply: {response!r}")
+    return int(body, 16)
+
+
+def normalize_zoom(raw: int) -> float:
+    """Map raw zoom (0x555 wide .. 0xFFF tele) to [0, 1]."""
+    span = _ZOOM_TELE - _ZOOM_WIDE
+    return max(0.0, min(1.0, (raw - _ZOOM_WIDE) / span))
+
+
+def zoom_position_command(norm: float) -> str:
+    """Absolute-zoom command body for a normalized position, e.g. ``AXZ9C0``.
+
+    This is a *position* recall (``#AXZ``), unlike :func:`zoom_command`, which sets a
+    zoom *speed*. Recalling the position is what lets a stored shot be restored at the
+    focal length it was framed at — driving zoom by speed alone can never do that.
+    """
+    norm = max(0.0, min(1.0, norm))
+    raw = round(_ZOOM_WIDE + norm * (_ZOOM_TELE - _ZOOM_WIDE))
+    return f"AXZ{raw:03X}"
+
+
 @dataclass
 class AWClient:
     """Sends AW pan/tilt/zoom speed commands to a camera over HTTP.
@@ -141,6 +173,28 @@ class AWClient:
             return normalize_pt(*parse_ptd(text))
         except Exception:  # noqa: BLE001 — best-effort telemetry
             return None
+
+    def query_zoom(self) -> float | None:
+        """Read the current zoom position via ``#GZ``, normalized to [0, 1] (0 = wide).
+
+        Returns None on any error so a flaky query never crashes the loop.
+        """
+        try:
+            text = self._get(ptz_url(self.host, "GZ", scheme=self.scheme))
+            return normalize_zoom(parse_gz(text))
+        except Exception:  # noqa: BLE001 — best-effort telemetry
+            return None
+
+    def recall_zoom(self, norm: float) -> None:
+        """Drive zoom to an absolute position (``#AXZ``).
+
+        Used to restore a stored shot's focal length when homing. Auto-zoom moves the
+        lens, so returning a camera to its home pan/tilt alone would put it back on the
+        right subject at the wrong focal length — this is what closes that gap.
+        """
+        self._respect_gap()
+        self._get(ptz_url(self.host, zoom_position_command(norm), scheme=self.scheme))
+        self._last_zoom = None  # force the next speed command to be re-sent
 
     def _respect_gap(self) -> None:
         wait = self.min_gap_s - (time.monotonic() - self._last_send)
