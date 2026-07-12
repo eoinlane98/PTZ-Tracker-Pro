@@ -96,7 +96,8 @@ def _make_loop(cfg: Config) -> TrackingLoop:
     return TrackingLoop(
         source, detector, controller, camera,
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
-        target_mode=cfg.track.target_mode, lost_grace_s=cfg.track.lost_grace_s,
+        target_mode=cfg.track.target_mode, group_max_gap=cfg.track.group_max_gap,
+        lost_grace_s=cfg.track.lost_grace_s,
         lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
         roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,

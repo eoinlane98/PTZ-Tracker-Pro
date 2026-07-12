@@ -44,7 +44,12 @@ class DetectConfig:
 class TrackConfig:
     aim_x: float = 0.5             # desired subject position (fraction of frame)
     aim_y: float = 0.45            # slightly above center keeps a standing subject framed
-    target_mode: str = "most_central"  # "largest" | "most_central" | "locked"
+    target_mode: str = "most_central"  # "largest" | "most_central" | "locked" | "group"
+    # "group": frame everyone on stage as a pair/ensemble (union box) rather than
+    # centering one person and pushing the others out of frame. Subjects separated from
+    # the cluster by more than this fraction of frame width are left out (a lone crew
+    # member at the edge can't drag the shot); >= 1.0 groups everything in the zone.
+    group_max_gap: float = 0.5
     # tracking zone: only track subjects whose center is inside this rectangle
     # (fractions of frame: x0, y0, x1, y1). Use it to exclude foreground audience /
     # off-stage areas. Full frame = no restriction.
