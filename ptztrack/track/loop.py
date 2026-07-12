@@ -20,6 +20,7 @@ from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
 from .filter import AlphaBetaTracker
 from .limits import ramp_axis, soft_limit
+from . import reid
 from .select import filter_candidates, keep_lock, pick_target
 
 
@@ -58,6 +59,8 @@ class TrackingLoop:
                  limit_margin: float = 0.15,
                  limit_pan_rate: float = 0.6, limit_tilt_rate: float = 0.5,
                  zoom_limits: tuple[float, float] = (0.0, 1.0),
+                 reid_min_score: float = 0.55, reid_appearance_w: float = 0.65,
+                 reid_search: float = 0.5,
                  read_position=None, read_zoom=None, limit_poll_s: float = 0.3,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
@@ -106,8 +109,56 @@ class TrackingLoop:
         self._last_size: tuple[float, float, float] = (0.0, 0.0, 1.0)
         self._last_step: float | None = None
         self._candidates: list[Box] = []
+        self.reid_min_score = reid_min_score
+        self.reid_appearance_w = reid_appearance_w
+        self.reid_search = reid_search
+        self._lock_desc = None      # appearance of the person we were told to follow
+        self.lock_score = 0.0       # confidence in the current match (for the UI)
 
-    def _select(self, boxes: list[Box], fw: int, fh: int) -> Box | None:
+    def lock_on(self, box: Box) -> None:
+        """Follow this specific person. Their appearance is captured on the next frame."""
+        self._locked = box
+        self._lock_desc = None
+        self.lock_score = 0.0
+        self.target_mode = "locked"
+
+    def release_lock(self) -> None:
+        self._locked = None
+        self._lock_desc = None
+        self.lock_score = 0.0
+
+    def _select(self, boxes: list[Box], fw: int, fh: int, frame=None) -> Box | None:
+        if self.target_mode == "locked" and frame is not None:
+            # Capture the appearance of the person the operator picked.
+            if self._lock_desc is None and self._locked is not None:
+                self._lock_desc = reid.descriptor(frame, self._locked)
+            if self._lock_desc is not None:
+                # Where the filter thinks our subject is. None once the track has lapsed
+                # (occluded, or off frame) — then re-id runs on appearance alone, which is
+                # what lets us pick them up again wherever they reappear.
+                predicted = None
+                if self.filter.initialized and self._last_seen is not None:
+                    px, py = self.filter.estimate()
+                    predicted = (px * fw, py * fh)
+                pick, score = reid.match(
+                    boxes, self._lock_desc, frame, fw, predicted,
+                    min_score=self.reid_min_score,
+                    appearance_w=self.reid_appearance_w,
+                    search=self.reid_search)
+                self.lock_score = score
+                if pick is not None:
+                    # Only adapt the descriptor when we are sure — an appearance model that
+                    # updates on a shaky match drifts onto the wrong person one frame at a
+                    # time, which is precisely what we are trying to prevent.
+                    if score >= self.reid_min_score + 0.15:
+                        self._lock_desc = reid.blend(
+                            self._lock_desc, reid.descriptor(frame, pick))
+                # None => nobody here is confidently our subject. Follow NOBODY rather than
+                # snapping to a stranger; the filter coasts and we re-acquire on appearance.
+                return pick
+        return self._select_geometric(boxes, fw, fh)
+
+    def _select_geometric(self, boxes: list[Box], fw: int, fh: int) -> Box | None:
         if self.target_mode == "locked" and self._locked is not None:
             cont = keep_lock(self._locked, boxes)
             if cont is not None:
@@ -182,7 +233,7 @@ class TrackingLoop:
             boxes = filter_candidates(self.detector.detect(frame), fw, fh,
                                       roi=self.roi, max_h=self.max_box_height)
             self._candidates = boxes
-            detected = self._select(boxes, fw, fh)
+            detected = self._select(boxes, fw, fh, frame)
             if detected is not None:
                 dt_det = dt if self._last_detect_t is None else max(1e-3, now - self._last_detect_t)
                 self.filter.update(detected.cx / fw, detected.cy / fh, dt_det)
