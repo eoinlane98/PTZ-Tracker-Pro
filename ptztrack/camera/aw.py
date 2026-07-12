@@ -98,6 +98,36 @@ def normalize_pt(pan_raw: int, tilt_raw: int) -> tuple[float, float]:
             (tilt_raw - _PT_CENTER) / _PT_CENTER)
 
 
+def parse_apc(response: str) -> tuple[int, int]:
+    """Parse an ``#APC`` reply (``aPC91377312``) into raw (pan, tilt)."""
+    body = response.strip()
+    if body[:3].lower() == "apc":
+        body = body[3:]
+    if len(body) < 8:
+        raise ValueError(f"short APC reply: {response!r}")
+    return int(body[0:4], 16), int(body[4:8], 16)
+
+
+def denormalize_pt(pan: float, tilt: float) -> tuple[int, int]:
+    """Map [-1, 1] pan/tilt back to raw 0..0xFFFF (inverse of :func:`normalize_pt`)."""
+    def raw(v: float) -> int:
+        r = round(_PT_CENTER + max(-1.0, min(1.0, v)) * _PT_CENTER)
+        return max(0, min(0xFFFF, r))
+    return raw(pan), raw(tilt)
+
+
+def aps_command(pan: float, tilt: float, speed: int = 0x0F, table: int = 0) -> str:
+    """Absolute pan/tilt move at a chosen speed: ``APS<pan4><tilt4><speed2><table1>``.
+
+    The trailing speed-table digit is mandatory — ``#APS`` without it is rejected
+    (``eR1:APS``). Recalling a position outright is precise (lands within ~1 raw unit)
+    and far simpler than nudging toward it with a proportional loop.
+    """
+    p, t = denormalize_pt(pan, tilt)
+    speed = max(0x01, min(0x1D, speed))
+    return f"APS{p:04X}{t:04X}{speed:02X}{table:1d}"
+
+
 _ZOOM_WIDE = 0x555   # widest optical position
 _ZOOM_TELE = 0xFFF   # most telephoto
 
@@ -184,6 +214,17 @@ class AWClient:
             return normalize_zoom(parse_gz(text))
         except Exception:  # noqa: BLE001 — best-effort telemetry
             return None
+
+    def recall_position(self, pan: float, tilt: float, speed: int = 0x0F) -> None:
+        """Move to an absolute pan/tilt at a set speed (``#APS``).
+
+        A one-shot precise move — used for shot recall. Much better than driving toward
+        the target with speed commands and watching the position: exact, smooth, and it
+        can't overshoot or stall in the head's near-stop crawl.
+        """
+        self._respect_gap()
+        self._get(ptz_url(self.host, aps_command(pan, tilt, speed), scheme=self.scheme))
+        self._last_pts = None  # our speed state is stale after an absolute move
 
     def recall_zoom(self, norm: float) -> None:
         """Drive zoom to an absolute position (``#AXZ``).

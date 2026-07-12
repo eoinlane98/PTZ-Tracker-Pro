@@ -72,6 +72,9 @@ LOOP_HZ = 15.0
 COMPANION_URL = "http://localhost:8000"
 HOMES_FILE = "camera_homes.json"
 LIMITS_FILE = "camera_limits.json"
+SHOTS_FILE = "camera_shots.json"
+SHOT_NAMES = ["WIDE", "MED", "TIGHT"]   # three stored shots per camera
+SHOT_SPEED = 0x0F                       # absolute-recall speed (smooth, not a snap)
 PREVIEW_FPS = 8
 HEALTH_PERIOD = 10.0      # seconds between health checks
 HEALTH_FAILS = 3          # consecutive failed position queries before we call it dead
@@ -89,6 +92,8 @@ limits: dict = {}         # host -> DEFAULT_LIMITS-shaped dict
 last_result: dict = {}
 auto_manual: dict = {}
 locked_on: dict = {}      # host -> True when following an operator-picked person
+shots: dict = {}          # host -> [ [pan,tilt,zoom] | None ] x3   (WIDE / MED / TIGHT)
+shot_idx: dict = {}       # host -> index of the shot we are currently on
 _arm_lock = threading.Lock()
 
 
@@ -219,6 +224,9 @@ def _arm(h: str, quiet: bool = False) -> bool:
 
 saved_homes = load_homes()
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
+_saved_shots = _load_json(SHOTS_FILE)
+shots = {h: (_saved_shots.get(h) or [None] * len(SHOT_NAMES)) for h in HOSTS}
+shot_idx = {h: None for h in HOSTS}
 
 print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
 for _h in HOSTS:
@@ -401,6 +409,118 @@ def take_cam(h: str) -> str:
     return "manual"
 
 
+# ---------------------------------------------------------------- stored shots
+def save_shots() -> None:
+    try:
+        with open(SHOTS_FILE, "w") as f:
+            json.dump(shots, f, indent=2)
+    except Exception as e:
+        print(f"could not save shots: {e}", flush=True)
+
+
+def push_shot_vars(h: str) -> None:
+    """Tell Companion which shot this camera is on, so the button can say so."""
+    i = shot_idx.get(h)
+    name = SHOT_NAMES[i] if i is not None and shots[h][i] else "-"
+    num = str(i + 1) if i is not None and shots[h][i] else "-"
+    for var, val in ((f"cam{cid(h)}_shot", name), (f"cam{cid(h)}_shotnum", num)):
+        url = f"{COMPANION_URL}/set/custom-variable/{var}?value={urllib.parse.quote(val)}"
+        threading.Thread(
+            target=lambda u=url: _quiet_get(u), daemon=True).start()
+
+
+def _quiet_get(url: str) -> None:
+    try:
+        urllib.request.urlopen(url, timeout=1.5).read()
+    except Exception:
+        pass
+
+
+def setshot_cam(h: str, n: int) -> str:
+    """Store the camera's current SHOT (pan, tilt, zoom) in slot n (1-3)."""
+    if h not in loops:
+        return "offline"
+    if not 1 <= n <= len(SHOT_NAMES):
+        return "bad slot"
+    cam = loops[h].camera
+    pos, zoom = cam.query_position(), cam.query_zoom()
+    if pos is None:
+        return "error"
+    shots[h][n - 1] = [pos[0], pos[1], zoom]
+    shot_idx[h] = n - 1
+    save_shots()
+    push_shot_vars(h)
+    print(f"cam {cid(h)} shot {n} ({SHOT_NAMES[n-1]}) set -> "
+          f"pan={pos[0]:.3f} tilt={pos[1]:.3f} zoom={zoom:.3f}", flush=True)
+    return f"{SHOT_NAMES[n-1]} stored"
+
+
+def _recall_shot(h: str, i: int) -> None:
+    """Move to stored shot i — absolute pan/tilt + absolute zoom, precise and smooth."""
+    cam = loops[h].camera
+    pan, tilt, zoom = shots[h][i]
+    set_state(h, "homing")
+    try:
+        if zoom is not None:
+            cam.recall_zoom(zoom)
+        cam.recall_position(pan, tilt, SHOT_SPEED)
+        # Absolute moves stop themselves at the target. Do NOT send stop() here: a stop
+        # carries a zoom-stop (Z50), which cuts the zoom recall short. Pan/tilt usually
+        # arrive first (often instantly, if only the zoom changed), so stopping on their
+        # arrival would freeze the lens mid-travel — which is exactly what it did.
+        # Wait for BOTH axes to land.
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            p = cam.query_position()
+            pt_ok = p is not None and abs(p[0] - pan) <= 0.004 and abs(p[1] - tilt) <= 0.004
+            if zoom is None:
+                z_ok = True
+            else:
+                z = cam.query_zoom()
+                z_ok = z is not None and abs(z - zoom) <= 0.01
+            if pt_ok and z_ok:
+                break
+            time.sleep(0.15)
+    except Exception as e:
+        print(f"cam {cid(h)} shot recall error: {e}", flush=True)
+    finally:
+        set_state(h, "idle")
+        push_shot_vars(h)
+    print(f"cam {cid(h)} -> shot {i+1} ({SHOT_NAMES[i]})", flush=True)
+
+
+def shot_cam(h: str, n: int | None = None) -> str:
+    """Recall shot n, or with no n CYCLE to the next stored shot.
+
+    One button per camera: press it and it steps WIDE -> MED -> TIGHT -> WIDE. Tracking
+    is released first — a stored shot is a framing decision, and leaving the tracker
+    driving would just fight the move.
+    """
+    if h not in loops:
+        return "offline"
+    have = [i for i, s in enumerate(shots[h]) if s]
+    if not have:
+        return "no shots stored"
+
+    if n is None:                                   # cycle to the next stored shot
+        cur = shot_idx.get(h)
+        nxt = have[0] if cur is None else next(
+            (i for i in have if i > cur), have[0])  # wrap around
+    else:
+        if not 1 <= n <= len(SHOT_NAMES) or not shots[h][n - 1]:
+            return "shot not set"
+        nxt = n - 1
+
+    if cam_state[h] in ("tracking", "manual"):      # let go before moving
+        auto_cam(h)
+        set_state(h, "idle")
+        time.sleep(0.2)
+        loops[h].camera.stop()
+    shot_idx[h] = nxt
+    threading.Thread(target=_recall_shot, args=(h, nxt), daemon=True).start()
+    return SHOT_NAMES[nxt]
+
+
 def sethome_cam(h: str) -> str:
     """Store the current SHOT — pan, tilt and zoom — as home, and re-anchor the limits."""
     if h not in loops:
@@ -516,10 +636,13 @@ for (const c of cams) {
        <span class="badge idle" id="s${c}">idle</span>
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
+       <button onclick="fetch('/shot/${c}')" title="cycle WIDE -> MED -> TIGHT">Shot ▸</button>
        <button onclick="fetch('/auto/${c}')">Auto</button>
        <button onclick="fetch('/take/${c}')">TAKE</button>
        <button onclick="if(confirm('Set CAM ${c} home to its current shot?'))
                         fetch('/sethome/${c}')">Set Home</button>
+       <button onclick="const n=prompt('Store current framing as which shot? 1=WIDE 2=MED 3=TIGHT');
+                        if(n) fetch(`/setshot/${c}/${n}`)">Set Shot</button>
      </div>
    </div>`);
 }
@@ -625,6 +748,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._not_found()
             return self._ok(f"{arg}:{follow_cam(h, x, y)}")
 
+        if cmd in ("shot", "setshot"):
+            h = ID_TO_HOST.get(arg or "")
+            if not h:
+                return self._not_found()
+            n = None
+            if len(parts) > 2:
+                try:
+                    n = int(parts[2])
+                except ValueError:
+                    return self._not_found()
+            if cmd == "setshot":
+                return self._ok(f"{arg}:{setshot_cam(h, n or 0)}")
+            return self._ok(f"{arg}:{shot_cam(h, n)}")
+
         if cmd in ("start", "stop", "toggle", "sethome", "take", "auto"):
             fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam,
                   "sethome": sethome_cam, "take": take_cam, "auto": auto_cam}[cmd]
@@ -645,6 +782,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     for _h in HOSTS:
         notify_companion(_h, public_state(_h))
+        push_shot_vars(_h)
     print(f"READY — control on :{PORT}   dashboard: http://localhost:{PORT}/dashboard",
           flush=True)
     print("  per-cam: /toggle /take /sethome /follow?x=&y= /auto   (id = octet or 1-5)",

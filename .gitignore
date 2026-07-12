@@ -8,3 +8,5 @@ config.toml
 *.mp4
 *.log
 camera_homes.json
+camera_shots.json
+camera_limits.json
