@@ -78,6 +78,8 @@ SHOT_SPEED = 0x0F                       # absolute-recall speed (smooth, not a s
 PREVIEW_FPS = 8
 HEALTH_PERIOD = 10.0      # seconds between health checks
 HEALTH_FAILS = 3          # consecutive failed position queries before we call it dead
+LOST_RETURN_S = 6.0       # subject gone this long -> drift back to the home shot and wait
+LOST_RETURN_SPEED = 0x08  # slow: a graceful drift back, not a snap
 
 # Soft limits, as a range around each camera's HOME shot. Anchoring to home is what
 # makes them meaningful: "don't wander more than this far from the shot I framed".
@@ -124,6 +126,8 @@ locked_on: dict = {}      # host -> True when following an operator-picked perso
 shots: dict = {}          # host -> [ [pan,tilt,zoom] | None ] x3   (WIDE / MED / TIGHT)
 shot_idx: dict = {}       # host -> index of the shot we are currently on
 cam_mode: dict = {}       # host -> SOLO | GROUP | CROWD
+lost_since: dict = {}     # host -> when we last had the subject (None while we have them)
+returning: dict = {}      # host -> True while drifting home / parked waiting for them
 _arm_lock = threading.Lock()
 
 
@@ -153,6 +157,8 @@ def public_state(h: str) -> str:
     st = cam_state.get(h, "offline")
     if st == "tracking" and auto_manual.get(h):
         return "manual"
+    if st == "tracking" and returning.get(h):
+        return "waiting"          # subject gone: back at the home shot, still watching
     if st == "tracking" and locked_on.get(h):
         return "locked"
     return st
@@ -362,6 +368,41 @@ threading.Thread(target=_health, daemon=True).start()
 
 
 # ---------------------------------------------------------------- tracking workers
+def _begin_return(h: str) -> None:
+    """Subject is gone: drift back to the home shot and wait there, still watching.
+
+    The loop's driving is switched OFF for the trip. It must be: the head is
+    last-command-wins, so the stop the loop emits every step while it has no subject
+    would cancel the absolute move the instant it started. Detection keeps running with
+    driving disabled, so the moment the subject reappears we can take back over.
+    """
+    lp = loops[h]
+    lp.enabled = False
+    returning[h] = True
+    notify_companion(h, "waiting")
+    tp, tt, tz = home[h]
+    try:
+        if tz is not None:
+            lp.camera.recall_zoom(tz)
+        lp.camera.recall_position(tp, tt, LOST_RETURN_SPEED)
+    except Exception:
+        pass
+    print(f"cam {cid(h)} -> subject lost {LOST_RETURN_S:.0f}s, drifting back to home shot",
+          flush=True)
+
+
+def _resume_from_return(h: str) -> None:
+    lp = loops[h]
+    lp._suspend()
+    lp._last_step = None
+    lp._last_seen = None
+    lp.enabled = True                 # its drive commands now override the recall
+    returning[h] = False
+    lost_since[h] = None
+    notify_companion(h, "locked" if locked_on.get(h) else "tracking")
+    print(f"cam {cid(h)} -> subject back, resuming", flush=True)
+
+
 def _worker(h: str) -> None:
     while True:
         lp = loops.get(h)
@@ -375,6 +416,20 @@ def _worker(h: str) -> None:
                     print(f"cam {cid(h)} -> "
                           + ("AUTO-MANUAL (uncommanded motion; paused)" if res.manual
                              else "tracking (manual released)"), flush=True)
+
+                now = time.monotonic()
+                if returning.get(h):
+                    # parked (or heading) home — watch for the subject to come back
+                    if res.candidates:
+                        _resume_from_return(h)
+                elif not res.manual:
+                    if res.found:
+                        lost_since[h] = None
+                    else:
+                        if lost_since.get(h) is None:
+                            lost_since[h] = now
+                        elif now - lost_since[h] >= LOST_RETURN_S:
+                            _begin_return(h)
             except Exception:
                 time.sleep(0.05)
         else:
@@ -428,6 +483,8 @@ def _reset_loop(h: str) -> None:
     lp._last_step = None
     lp._last_seen = None
     lp.enabled = True
+    lost_since[h] = None
+    returning[h] = False
 
 
 def start_cam(h: str) -> str:
@@ -692,6 +749,7 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
  .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
  .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
  .locked{background:#7d3fbf;color:#fff}.offline{background:#8a1f1f;color:#fff}
+ .waiting{background:#4a4a2a;color:#e8e0a0}
  .sp{flex:1}
  button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;
         padding:4px 10px;cursor:pointer;font-size:12px}
