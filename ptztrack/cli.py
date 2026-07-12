@@ -95,7 +95,7 @@ def _make_loop(cfg: Config) -> TrackingLoop:
     controller = TrackController(cfg.controller)
     return TrackingLoop(
         source, detector, controller, camera,
-        aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
+        aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, headroom=cfg.track.headroom,
         target_mode=cfg.track.target_mode, group_max_gap=cfg.track.group_max_gap,
         lost_grace_s=cfg.track.lost_grace_s,
         lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
