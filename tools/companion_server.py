@@ -1,19 +1,28 @@
-"""HTTP control server for Bitfocus Companion (or any HTTP control surface).
+"""Control server for Bitfocus Companion / Stream Deck + a live multiview dashboard.
 
-Keeps N cameras armed (RTSP open + YOLO loaded) and toggles auto-tracking PER CAMERA
-via HTTP, so a Companion "Generic HTTP" button gives an INSTANT response.
+Keeps N cameras armed (RTSP open + YOLO loaded) so button presses are instant.
 
-Endpoints (GET or POST). <id> is a camera's last IP octet (10/12/14/15/22) or index (1-5):
-    /toggle/<id>   start that camera if idle, else stop+home it   (best for one button/cam)
-    /start/<id>    start tracking that camera
-    /stop/<id>     stop + home that camera
-    /start         start ALL cameras
-    /stop          stop + home ALL cameras
-    /status        one line per camera: "<id>:idle|tracking|homing"
-    /status/<id>   -> "state=idle|tracking|homing"  (for per-button feedback polling)
+Endpoints (GET or POST). <id> = camera's last IP octet (10/12/14/15/22) or index (1-5):
+    /toggle/<id>    start that camera if idle, else stop + return it home
+    /start/<id>     start tracking that camera
+    /stop/<id>      stop tracking + return that camera home
+    /sethome/<id>   remember the camera's CURRENT position as its home (persisted)
+    /start /stop /sethome         same, for ALL cameras
+    /status         one line per camera: "<id>:idle|tracking|homing|manual"
+    /status/<id>    -> "state=..."            (for Companion button feedback)
+    /dashboard      live multiview: every camera's feed with the tracking overlay
+    /preview/<id>   MJPEG stream of one camera (with overlay while tracking)
 
-Companion (running on this Mac): Generic HTTP module -> a button per camera doing
-    GET http://localhost:8765/toggle/14   (etc.)
+Home positions: loaded from camera_homes.json if present, else the position each camera
+is in at startup. /sethome lets an operator frame a shot and store it as the return-to
+position — so "stop tracking" goes back to a *chosen* shot, not wherever it was armed.
+
+Manual override (AW-RP150): tracking auto-pauses when the operator drives a camera from
+the panel (the loop sees the head move while we commanded a hold) and resumes a few
+seconds after they stop. State is reported as "manual" while paused.
+
+Companion feedback: on every state change the server sets custom variable cam<id> via
+Companion's HTTP API (must be enabled in Companion settings).
 
 Run:  ./.venv312/bin/python tools/companion_server.py
 """
@@ -21,25 +30,33 @@ from __future__ import annotations
 
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+import json
 import threading
 import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cv2
+
 from ptztrack import config as cfgmod
 from ptztrack.cli import _make_loop
 from ptztrack.models import PanTiltZoom
+from ptztrack.ui.preview import draw_overlay
 
 HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.14", "192.168.0.15", "192.168.0.22"]
 PORT = 8765
 LOOP_HZ = 15.0
+COMPANION_URL = "http://localhost:8000"   # Companion's admin/API port
+HOMES_FILE = "camera_homes.json"
+PREVIEW_FPS = 8                            # dashboard stream rate (keep modest: 5 cams)
 
-# Push state into Companion custom variables so buttons can color themselves.
-# Needs Companion's HTTP API enabled (Settings) and custom variables named cam<id>.
-COMPANION_URL = "http://localhost:8000"
-
-ID_TO_HOST: dict = {}     # built after arming, from the cameras that actually came up
+ID_TO_HOST: dict = {}
+cam_state: dict = {}      # host -> idle | tracking | homing | manual
+cam_lock: dict = {}
+loops: dict = {}
+home: dict = {}           # host -> (pan, tilt)
+last_result: dict = {}    # host -> most recent StepResult (for the overlay)
 
 
 def cid(host: str) -> str:
@@ -47,11 +64,7 @@ def cid(host: str) -> str:
 
 
 def notify_companion(host: str, state: str) -> None:
-    """Fire-and-forget: set Companion custom variable cam<id> = state.
-
-    Silently ignored if Companion is closed or its HTTP API is off — feedback colors
-    are a nicety, they must never block or break tracking.
-    """
+    """Fire-and-forget: set Companion custom variable cam<id>. Never blocks tracking."""
     url = (f"{COMPANION_URL}/set/custom-variable/cam{cid(host)}"
            f"?value={urllib.parse.quote(state)}")
 
@@ -64,11 +77,33 @@ def notify_companion(host: str, state: str) -> None:
     threading.Thread(target=go, daemon=True).start()
 
 
+def set_state(host: str, state: str) -> None:
+    cam_state[host] = state
+    notify_companion(host, state)
+
+
+# ---------------------------------------------------------------- home positions
+def load_homes() -> dict:
+    try:
+        with open(HOMES_FILE) as f:
+            return {k: tuple(v) for k, v in json.load(f).items()}
+    except Exception:
+        return {}
+
+
+def save_homes() -> None:
+    try:
+        with open(HOMES_FILE, "w") as f:
+            json.dump({k: list(v) for k, v in home.items()}, f, indent=2)
+    except Exception as e:
+        print(f"could not save homes: {e}", flush=True)
+
+
 def make_cfg(host: str):
     c = cfgmod.load("config.toml")
     c.camera.host, c.camera.backend, c.camera.scheme = host, "aw", "http"
     c.video.source = "rtsp"
-    c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
+    c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"   # 640x360
     c.video.width, c.video.height = 640, 360
     c.detect.backend, c.detect.model = "yolo", "yolov8n.pt"
     c.detect.scale_width, c.detect.imgsz = 0, 384
@@ -76,7 +111,11 @@ def make_cfg(host: str):
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
     c.track.filter_alpha, c.track.filter_beta = 0.5, 0.1
     c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 0.0
-    c.track.override_enabled = False
+    # AW-RP150 coexistence: pause tracking while the operator drives the panel.
+    c.track.override_enabled = True
+    c.track.override_cooldown_s = 3.0
+    c.track.override_poll_s = 0.3          # don't crowd the 40ms-gap-limited head
+    c.track.override_pos_threshold = 0.01  # well above the ~0.001 readback noise
     c.controller.deadzone_x, c.controller.deadzone_y = 0.10, 0.12
     c.controller.max_pan, c.controller.max_tilt, c.controller.max_slew = 0.35, 0.25, 0.05
     c.controller.pan_kp, c.controller.pan_ki, c.controller.pan_kd = 0.9, 0.0, 0.08
@@ -85,15 +124,11 @@ def make_cfg(host: str):
     return c
 
 
-cam_state: dict = {}          # host -> "idle" | "tracking" | "homing"
-cam_lock: dict = {}
-loops: dict = {}
-home: dict = {}
-
-print(f"Arming up to {len(HOSTS)} cameras for Companion control (YOLO + RTSP)…", flush=True)
+saved_homes = load_homes()
+print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
 for h in HOSTS:
     lp = None
-    for attempt in range(1, 4):                 # retry: LAN/camera may not be ready at boot
+    for attempt in range(1, 4):
         try:
             lp = _make_loop(make_cfg(h))
             break
@@ -101,35 +136,52 @@ for h in HOSTS:
             print(f"  cam {cid(h)} arm attempt {attempt}/3 failed: {e}", flush=True)
             time.sleep(3)
     if lp is None:
-        print(f"  cam {cid(h)} UNREACHABLE — skipping (its buttons will 404)", flush=True)
+        print(f"  cam {cid(h)} UNREACHABLE — skipping", flush=True)
         continue
-    home[h] = lp.camera.query_position()
+    pos = lp.camera.query_position()
+    home[h] = saved_homes.get(h) or pos          # saved home wins; else where it sits now
     for _ in range(2):
         lp.run_once()
     lp.camera.stop()
     loops[h] = lp
     cam_state[h] = "idle"
     cam_lock[h] = threading.Lock()
-    print(f"  cam {cid(h)} ({h}) ready", flush=True)
+    last_result[h] = None
+    src = "saved" if h in saved_homes else "current position"
+    print(f"  cam {cid(h)} ready (home={tuple(round(v,3) for v in home[h])} from {src})",
+          flush=True)
 
 if not loops:
     raise SystemExit("no cameras reachable — check the camera LAN (en7) and retry")
 
-# id resolution (last octet or 1-based index) built from cameras that actually armed
 for _i, _h in enumerate(loops, 1):
     ID_TO_HOST[cid(_h)] = _h
     ID_TO_HOST[str(_i)] = _h
 
 
+# ---------------------------------------------------------------- tracking workers
 def _worker(h: str) -> None:
     lp = loops[h]
+    was_manual = False
     while True:
-        if cam_state[h] == "tracking":
+        if cam_state[h] in ("tracking", "manual"):
             try:
-                lp.run_once()
+                res = lp.run_once()
+                last_result[h] = res
+                if res.manual and not was_manual:            # operator grabbed the panel
+                    was_manual = True
+                    set_state(h, "manual")
+                    print(f"cam {cid(h)} -> MANUAL (operator driving; tracking paused)",
+                          flush=True)
+                elif not res.manual and was_manual:          # they let go -> resume
+                    was_manual = False
+                    set_state(h, "tracking")
+                    print(f"cam {cid(h)} -> tracking (manual released)", flush=True)
             except Exception:
                 time.sleep(0.05)
         else:
+            last_result[h] = None
+            was_manual = False
             time.sleep(0.05)
 
 
@@ -137,6 +189,7 @@ for h in loops:
     threading.Thread(target=_worker, args=(h,), daemon=True).start()
 
 
+# ---------------------------------------------------------------- actions
 def _home_one(h: str) -> None:
     cam = loops[h].camera
     tp, tt = home[h]
@@ -160,8 +213,7 @@ def _home_one(h: str) -> None:
         if p and abs(p[0]-tp) <= TOL and abs(p[1]-tt) <= TOL:
             break
     cam.stop()
-    cam_state[h] = "idle"
-    notify_companion(h, "idle")
+    set_state(h, "idle")
     print(f"cam {cid(h)} homed -> idle", flush=True)
 
 
@@ -174,18 +226,16 @@ def start_cam(h: str) -> str:
         lp._last_step = None
         lp._last_seen = None
         lp.enabled = True
-        cam_state[h] = "tracking"
-    notify_companion(h, "tracking")
+        set_state(h, "tracking")
     print(f"cam {cid(h)} -> tracking", flush=True)
     return "tracking"
 
 
 def stop_cam(h: str) -> str:
     with cam_lock[h]:
-        if cam_state[h] != "tracking":
+        if cam_state[h] not in ("tracking", "manual"):
             return cam_state[h]
-        cam_state[h] = "homing"
-    notify_companion(h, "homing")
+        set_state(h, "homing")
     time.sleep(0.2)
     loops[h].camera.stop()
     threading.Thread(target=_home_one, args=(h,), daemon=True).start()
@@ -194,22 +244,134 @@ def stop_cam(h: str) -> str:
 
 
 def toggle_cam(h: str) -> str:
-    return stop_cam(h) if cam_state[h] == "tracking" else start_cam(h)
+    return stop_cam(h) if cam_state[h] in ("tracking", "manual") else start_cam(h)
+
+
+def sethome_cam(h: str) -> str:
+    """Remember where the camera is pointing right now as its home/return position."""
+    pos = loops[h].camera.query_position()
+    if pos is None:
+        return "error: no position"
+    home[h] = pos
+    save_homes()
+    print(f"cam {cid(h)} home set -> {tuple(round(v,3) for v in pos)}", flush=True)
+    return f"home={pos[0]:.3f},{pos[1]:.3f}"
+
+
+# ---------------------------------------------------------------- dashboard
+DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multiview</title>
+<style>
+ body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
+ h1{font-size:16px;margin:10px 14px;font-weight:600}
+ .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px;padding:0 10px 14px}
+ .tile{background:#000;border:1px solid #333;border-radius:8px;overflow:hidden}
+ .tile img{width:100%;display:block;background:#000}
+ .bar{display:flex;align-items:center;gap:8px;padding:7px 10px;background:#1a1a1a}
+ .name{font-weight:600}
+ .badge{font-size:11px;padding:2px 8px;border-radius:99px;text-transform:uppercase;letter-spacing:.04em}
+ .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
+ .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
+ .sp{flex:1}
+ button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;
+        padding:4px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:#383838}
+</style>
+<h1>PTZ Tracker — live multiview <span style="color:#777;font-weight:400">
+(overlay shows detection box, aim point &amp; tracking zone while tracking)</span></h1>
+<div class=grid id=g></div>
+<script>
+const cams = CAMS;
+const g = document.getElementById('g');
+for (const c of cams) {
+  g.insertAdjacentHTML('beforeend', `
+   <div class=tile>
+     <img src="/preview/${c}">
+     <div class=bar>
+       <span class=name>CAM ${c}</span>
+       <span class="badge idle" id="s${c}">idle</span>
+       <span class=sp></span>
+       <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
+       <button onclick="if(confirm('Set CAM ${c} home to its current position?'))
+                        fetch('/sethome/${c}')">Set Home</button>
+     </div>
+   </div>`);
+}
+async function poll(){
+  try{
+    const t = await (await fetch('/status')).text();
+    for (const line of t.trim().split('\\n')) {
+      const [id, st] = line.split(':');
+      const el = document.getElementById('s'+id);
+      if (el) { el.textContent = st; el.className = 'badge ' + st; }
+    }
+  }catch(e){}
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+"""
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _ok(self, msg: str) -> None:
+    protocol_version = "HTTP/1.1"
+
+    def _ok(self, msg: str, ctype: str = "text/plain") -> None:
         b = msg.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
+
+    def _not_found(self):
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _mjpeg(self, h: str) -> None:
+        """Stream this camera: live frame, with the tracking overlay while tracking."""
+        self.send_response(200)
+        self.send_header("Age", "0")
+        self.send_header("Cache-Control", "no-cache, private")
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.end_headers()
+        lp = loops[h]
+        period = 1.0 / PREVIEW_FPS
+        try:
+            while True:
+                t0 = time.monotonic()
+                res = last_result.get(h)
+                if res is not None and res.frame is not None:
+                    img = draw_overlay(res.frame, res, None, 0.0, lp.roi)  # tracking view
+                else:
+                    img = lp.source.read()                                 # idle: raw feed
+                if img is not None:
+                    ok, buf = cv2.imencode(".jpg", img,
+                                           [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                    if ok:
+                        self.wfile.write(b"--frame\r\n")
+                        self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                        self.wfile.write(f"Content-Length: {len(buf)}\r\n\r\n".encode())
+                        self.wfile.write(buf.tobytes())
+                        self.wfile.write(b"\r\n")
+                slack = period - (time.monotonic() - t0)
+                if slack > 0:
+                    time.sleep(slack)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # browser closed the tab
 
     def _route(self) -> None:
         parts = self.path.split("?")[0].strip("/").split("/")
         cmd = parts[0] if parts else ""
         arg = parts[1] if len(parts) > 1 else None
+
+        if cmd in ("", "dashboard"):
+            ids = json.dumps([cid(h) for h in loops])
+            return self._ok(DASH_HTML.replace("CAMS", ids), "text/html; charset=utf-8")
+
+        if cmd == "preview":
+            h = ID_TO_HOST.get(arg or "")
+            return self._mjpeg(h) if h else self._not_found()
 
         if cmd == "status":
             if arg:
@@ -217,18 +379,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ok("state=" + cam_state[h]) if h else self._not_found()
             return self._ok("\n".join(f"{cid(h)}:{cam_state[h]}" for h in loops))
 
-        if cmd in ("start", "stop", "toggle"):
-            fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam}[cmd]
-            if arg is None:                       # all cameras
-                res = " ".join(f"{cid(h)}:{fn(h)}" for h in loops)
-                return self._ok(res)
+        if cmd in ("start", "stop", "toggle", "sethome"):
+            fn = {"start": start_cam, "stop": stop_cam,
+                  "toggle": toggle_cam, "sethome": sethome_cam}[cmd]
+            if arg is None:
+                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in loops))
             h = ID_TO_HOST.get(arg)
             return self._ok(f"{arg}:{fn(h)}") if h else self._not_found()
 
         self._not_found()
-
-    def _not_found(self):
-        self.send_response(404); self.end_headers()
 
     do_GET = _route
     do_POST = _route
@@ -238,9 +397,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    for _h in loops:                       # initialise Companion's feedback variables
+    for _h in loops:
         notify_companion(_h, "idle")
-    print(f"READY — Companion HTTP control on 0.0.0.0:{PORT}", flush=True)
-    print("  per-cam: /toggle/<id>  /start/<id>  /stop/<id>   (id = 10/12/14/15/22 or 1-5)", flush=True)
-    print("  all:     /start  /stop        status: /status  /status/<id>", flush=True)
+    print(f"READY — control on :{PORT}   dashboard: http://localhost:{PORT}/dashboard",
+          flush=True)
+    print("  per-cam: /toggle/<id>  /sethome/<id>  /start/<id>  /stop/<id>", flush=True)
+    print("  all:     /start /stop /sethome     status: /status  /status/<id>", flush=True)
+    print("  AW-RP150 manual override: ENABLED (tracking pauses while you drive)",
+          flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

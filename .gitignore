@@ -7,3 +7,4 @@ config.toml
 *.pt
 *.mp4
 *.log
+camera_homes.json
