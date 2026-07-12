@@ -42,7 +42,8 @@ class StepResult:
 class TrackingLoop:
     def __init__(self, source, detector, controller: TrackController, camera, *,
                  aim_x: float = 0.5, aim_y: float = 0.45,
-                 target_mode: str = "most_central", lost_grace_s: float = 0.6,
+                 target_mode: str = "most_central", group_max_gap: float = 0.5,
+                 lost_grace_s: float = 0.6,
                  lead_gain: float = 0.0, detect_hz: float = 0.0,
                  filter_alpha: float = 0.5, filter_beta: float = 0.2,
                  roi: tuple[float, float, float, float] | None = None,
@@ -59,6 +60,7 @@ class TrackingLoop:
         self.aim_x = aim_x
         self.aim_y = aim_y
         self.target_mode = target_mode
+        self.group_max_gap = group_max_gap
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
         self.roi = roi
@@ -89,7 +91,8 @@ class TrackingLoop:
             if cont is not None:
                 return cont
         return pick_target(boxes, fw, fh, mode=self.target_mode,
-                           aim_x=self.aim_x, aim_y=self.aim_y)
+                           aim_x=self.aim_x, aim_y=self.aim_y,
+                           group_max_gap=self.group_max_gap)
 
     def _suspend(self) -> None:
         self.controller.reset()

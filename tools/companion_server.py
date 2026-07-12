@@ -113,7 +113,11 @@ def make_cfg(host: str):
     c.video.width, c.video.height = 640, 360
     c.detect.backend, c.detect.model = "yolo", "yolov8n.pt"
     c.detect.scale_width, c.detect.imgsz = 0, 384
-    c.track.target_mode, c.track.roi = "largest", [0.0, 0.30, 1.0, 1.0]
+    # "group": frame everyone on stage together (union box) instead of centering one
+    # presenter and pushing the other out of shot. Degrades to normal single-subject
+    # tracking when only one person is present.
+    c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
+    c.track.group_max_gap = 0.5      # a lone crew member off to the side is excluded
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
     c.track.filter_alpha, c.track.filter_beta = 0.5, 0.1
     c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 0.0

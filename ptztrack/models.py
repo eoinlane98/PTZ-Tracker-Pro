@@ -39,8 +39,14 @@ class FrameError:
 
     ``ex`` is horizontal: -1 = subject at the far left, +1 = far right.
     ``ey`` is vertical:   -1 = subject at the top,      +1 = bottom.
-    ``size`` is the subject's larger dimension as a fraction of the frame height,
-    used for optional zoom control (keep the subject a target fraction of frame).
+    ``size`` is how much of the frame the subject fills, used for optional zoom
+    control: ``max(height/frame_height, width/frame_width)``.
+
+    Taking the max of both axes matters for *group* framing. A lone presenter is tall
+    and narrow, so height dominates and this is identical to the old height-only
+    measure. But two presenters standing apart form a box that is **wide and short** —
+    a height-only measure would never notice they don't fit, and the camera would
+    never zoom out. The width term is what makes the shot widen to hold them both.
     """
 
     ex: float
@@ -57,8 +63,9 @@ class FrameError:
         """
         ex = (box.cx / frame_w - aim_x) * 2.0
         ey = (box.cy / frame_h - aim_y) * 2.0
-        size = box.h / frame_h if frame_h else 0.0
-        return FrameError(ex=ex, ey=ey, size=size)
+        h_frac = box.h / frame_h if frame_h else 0.0
+        w_frac = box.w / frame_w if frame_w else 0.0
+        return FrameError(ex=ex, ey=ey, size=max(h_frac, w_frac))
 
 
 @dataclass(frozen=True)
