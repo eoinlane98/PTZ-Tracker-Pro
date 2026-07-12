@@ -193,7 +193,7 @@ def make_cfg(host: str):
     c.video.source = "rtsp"
     c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
     c.video.width, c.video.height = 640, 360
-    c.detect.backend, c.detect.model = "yolo", "yolov8n.onnx"   # 2.5x faster than .pt on this CPU
+    c.detect.backend, c.detect.model = "yolo", MODEL   # ONNX: ~2.5x faster than .pt here
     c.detect.scale_width, c.detect.imgsz = 0, 384
     c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
     c.track.group_max_gap = 0.5
@@ -301,6 +301,27 @@ def _arm(h: str, quiet: bool = False) -> bool:
     set_state(h, "idle")
     return True
 
+
+def ensure_model(path: str, imgsz: int) -> str:
+    """Export the ONNX model from the .pt weights if it is not there yet.
+
+    The ONNX model is a build artifact, not source — it is 12MB of binary and is derived
+    entirely from the .pt. Generating it on demand keeps it out of git while still letting
+    a fresh clone start without a manual export step.
+    """
+    if os.path.exists(path):
+        return path
+    print(f"{path} missing — exporting from yolov8n.pt (one-off, ~20s)…", flush=True)
+    try:
+        from ultralytics import YOLO
+        YOLO("yolov8n.pt").export(format="onnx", imgsz=imgsz, verbose=False)
+        return path
+    except Exception as e:
+        print(f"  export failed ({e}); falling back to yolov8n.pt", flush=True)
+        return "yolov8n.pt"
+
+
+MODEL = ensure_model("yolov8n.onnx", 384)
 
 saved_homes = load_homes()
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
