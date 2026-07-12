@@ -52,11 +52,17 @@ HOMES_FILE = "camera_homes.json"
 PREVIEW_FPS = 8                            # dashboard stream rate (keep modest: 5 cams)
 
 ID_TO_HOST: dict = {}
-cam_state: dict = {}      # host -> idle | tracking | homing | manual
+cam_state: dict = {}      # host -> idle | tracking | homing | manual  ("manual" = TAKE)
 cam_lock: dict = {}
 loops: dict = {}
 home: dict = {}           # host -> (pan, tilt)
 last_result: dict = {}    # host -> most recent StepResult (for the overlay)
+auto_manual: dict = {}    # host -> True while the *auto* override has paused tracking
+
+
+def public_state(h: str) -> str:
+    """What the operator should see: an auto-override pause reads as 'manual' too."""
+    return "manual" if auto_manual.get(h) and cam_state[h] == "tracking" else cam_state[h]
 
 
 def cid(host: str) -> str:
@@ -114,7 +120,7 @@ def make_cfg(host: str):
     # AW-RP150 coexistence: pause tracking while the operator drives the panel.
     c.track.override_enabled = True
     c.track.override_cooldown_s = 3.0
-    c.track.override_poll_s = 0.3          # don't crowd the 40ms-gap-limited head
+    c.track.override_poll_s = 0.15         # fast handover; still >> the 40ms head gap
     c.track.override_pos_threshold = 0.01  # well above the ~0.001 readback noise
     c.controller.deadzone_x, c.controller.deadzone_y = 0.10, 0.12
     c.controller.max_pan, c.controller.max_tilt, c.controller.max_slew = 0.35, 0.25, 0.05
@@ -162,26 +168,24 @@ for _i, _h in enumerate(loops, 1):
 # ---------------------------------------------------------------- tracking workers
 def _worker(h: str) -> None:
     lp = loops[h]
-    was_manual = False
     while True:
-        if cam_state[h] in ("tracking", "manual"):
+        if cam_state[h] == "tracking":
             try:
                 res = lp.run_once()
                 last_result[h] = res
-                if res.manual and not was_manual:            # operator grabbed the panel
-                    was_manual = True
-                    set_state(h, "manual")
-                    print(f"cam {cid(h)} -> MANUAL (operator driving; tracking paused)",
-                          flush=True)
-                elif not res.manual and was_manual:          # they let go -> resume
-                    was_manual = False
-                    set_state(h, "tracking")
-                    print(f"cam {cid(h)} -> tracking (manual released)", flush=True)
+                # Auto-override backstop: only fires while we were holding still.
+                if res.manual != auto_manual.get(h, False):
+                    auto_manual[h] = res.manual
+                    notify_companion(h, "manual" if res.manual else "tracking")
+                    print(f"cam {cid(h)} -> "
+                          + ("AUTO-MANUAL (uncommanded motion; tracking paused)"
+                             if res.manual else "tracking (manual released)"), flush=True)
             except Exception:
                 time.sleep(0.05)
         else:
+            # idle / homing / manual(TAKE): do not touch the camera at all.
             last_result[h] = None
-            was_manual = False
+            auto_manual[h] = False
             time.sleep(0.05)
 
 
@@ -247,6 +251,34 @@ def toggle_cam(h: str) -> str:
     return stop_cam(h) if cam_state[h] in ("tracking", "manual") else start_cam(h)
 
 
+def take_cam(h: str) -> str:
+    """Operator TAKE: hand this camera to the RP150 instantly — no homing, no fight.
+
+    Tracking lets go and the head stays exactly where it is; we send one stop (to halt
+    our own motion) and then go completely silent, so the panel has the head to itself.
+    Press again to hand it back and resume tracking from wherever they left it.
+    """
+    with cam_lock[h]:
+        if cam_state[h] == "manual":                  # give it back
+            lp = loops[h]
+            lp._suspend()
+            lp._last_step = None
+            lp._last_seen = None
+            lp.enabled = True
+            auto_manual[h] = False
+            set_state(h, "tracking")
+            print(f"cam {cid(h)} -> tracking (returned from operator)", flush=True)
+            return "tracking"
+        if cam_state[h] == "homing":
+            return cam_state[h]
+        set_state(h, "manual")                        # take it (from tracking or idle)
+    time.sleep(0.2)                                   # let the worker finish its step
+    loops[h].camera.stop()                            # halt OUR motion, then stay silent
+    print(f"cam {cid(h)} -> MANUAL (operator has the camera; tracking off, no homing)",
+          flush=True)
+    return "manual"
+
+
 def sethome_cam(h: str) -> str:
     """Remember where the camera is pointing right now as its home/return position."""
     pos = loops[h].camera.query_position()
@@ -291,6 +323,7 @@ for (const c of cams) {
        <span class="badge idle" id="s${c}">idle</span>
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
+       <button onclick="fetch('/take/${c}')">TAKE (RP150)</button>
        <button onclick="if(confirm('Set CAM ${c} home to its current position?'))
                         fetch('/sethome/${c}')">Set Home</button>
      </div>
@@ -376,12 +409,12 @@ class Handler(BaseHTTPRequestHandler):
         if cmd == "status":
             if arg:
                 h = ID_TO_HOST.get(arg)
-                return self._ok("state=" + cam_state[h]) if h else self._not_found()
-            return self._ok("\n".join(f"{cid(h)}:{cam_state[h]}" for h in loops))
+                return self._ok("state=" + public_state(h)) if h else self._not_found()
+            return self._ok("\n".join(f"{cid(h)}:{public_state(h)}" for h in loops))
 
-        if cmd in ("start", "stop", "toggle", "sethome"):
-            fn = {"start": start_cam, "stop": stop_cam,
-                  "toggle": toggle_cam, "sethome": sethome_cam}[cmd]
+        if cmd in ("start", "stop", "toggle", "sethome", "take"):
+            fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam,
+                  "sethome": sethome_cam, "take": take_cam}[cmd]
             if arg is None:
                 return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in loops))
             h = ID_TO_HOST.get(arg)
