@@ -10,3 +10,7 @@ config.toml
 camera_homes.json
 camera_shots.json
 camera_limits.json
+.DS_Store
+yolov8n.onnx
+yolov8n.mlpackage/
+yolov8n_openvino_model/
