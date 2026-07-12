@@ -104,6 +104,9 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         pan_limits=tuple(cfg.track.pan_limits), tilt_limits=tuple(cfg.track.tilt_limits),
         limit_margin=cfg.track.limit_margin,
         limit_pan_rate=cfg.track.limit_pan_rate, limit_tilt_rate=cfg.track.limit_tilt_rate,
+        zoom_limits=tuple(cfg.track.zoom_limits),
+        read_position=getattr(camera, 'query_position', None),
+        read_zoom=getattr(camera, 'query_zoom', None),
         override=build_override(cfg, camera),
     )
 

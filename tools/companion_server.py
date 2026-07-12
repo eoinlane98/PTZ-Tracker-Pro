@@ -3,26 +3,26 @@
 Keeps N cameras armed (RTSP open + YOLO loaded) so button presses are instant.
 
 Endpoints (GET or POST). <id> = camera's last IP octet (10/12/14/15/22) or index (1-5):
-    /toggle/<id>    start that camera if idle, else stop + return it home
-    /start/<id>     start tracking that camera
-    /stop/<id>      stop tracking + return that camera home
-    /sethome/<id>   remember the camera's CURRENT position as its home (persisted)
-    /start /stop /sethome         same, for ALL cameras
-    /status         one line per camera: "<id>:idle|tracking|homing|manual"
-    /status/<id>    -> "state=..."            (for Companion button feedback)
-    /dashboard      live multiview: every camera's feed with the tracking overlay
-    /preview/<id>   MJPEG stream of one camera (with overlay while tracking)
+    /toggle/<id>    start tracking if idle, else stop + return to the home shot
+    /start/<id>     start tracking          /stop/<id>   stop + home
+    /take/<id>      hand the camera to the RP150 (no homing); press again to hand back
+    /sethome/<id>   store the current SHOT (pan, tilt AND zoom) as home
+    /follow/<id>?x=&y=   FOLLOW THAT PERSON — lock the subject nearest the clicked point
+    /auto/<id>      release the lock, back to automatic group framing
+    /start /stop /sethome /auto          same, for ALL cameras
+    /status         "<id>:idle|tracking|manual|homing|offline[+locked]"
+    /status/<id>    -> "state=..."        (Companion button feedback)
+    /dashboard      live multiview — click a person to follow them
+    /preview/<id>   MJPEG stream (tracking overlay while tracking)
 
-Home positions: loaded from camera_homes.json if present, else the position each camera
-is in at startup. /sethome lets an operator frame a shot and store it as the return-to
-position — so "stop tracking" goes back to a *chosen* shot, not wherever it was armed.
+Health: a monitor re-arms a camera that drops off the LAN. The USB-Ethernet adapter on
+this rig is flaky, and a camera lost at startup used to stay dead until a restart —
+which, mid-show, is not a thing you can do.
 
-Manual override (AW-RP150): tracking auto-pauses when the operator drives a camera from
-the panel (the loop sees the head move while we commanded a hold) and resumes a few
-seconds after they stop. State is reported as "manual" while paused.
-
-Companion feedback: on every state change the server sets custom variable cam<id> via
-Companion's HTTP API (must be enabled in Companion settings).
+Soft limits: pan/tilt/zoom are bounded relative to each camera's home shot, so a bad
+lock can never sweep the camera off-stage into the audience or zoom to an extreme. The
+bounds are enforced against the camera's REAL reported position, not an integrated
+estimate of our own commands (the AW speed curve is far too non-linear for that).
 
 Run:  ./.venv312/bin/python tools/companion_server.py
 """
@@ -47,22 +47,27 @@ from ptztrack.ui.preview import draw_overlay
 HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.14", "192.168.0.15", "192.168.0.22"]
 PORT = 8765
 LOOP_HZ = 15.0
-COMPANION_URL = "http://localhost:8000"   # Companion's admin/API port
+COMPANION_URL = "http://localhost:8000"
 HOMES_FILE = "camera_homes.json"
-PREVIEW_FPS = 8                            # dashboard stream rate (keep modest: 5 cams)
+LIMITS_FILE = "camera_limits.json"
+PREVIEW_FPS = 8
+HEALTH_PERIOD = 10.0      # seconds between health checks
+HEALTH_FAILS = 3          # consecutive failed position queries before we call it dead
+
+# Soft limits, as a range around each camera's HOME shot. Anchoring to home is what
+# makes them meaningful: "don't wander more than this far from the shot I framed".
+DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
 
 ID_TO_HOST: dict = {}
-cam_state: dict = {}      # host -> idle | tracking | homing | manual  ("manual" = TAKE)
+cam_state: dict = {}      # host -> idle|tracking|manual|homing|offline
 cam_lock: dict = {}
-loops: dict = {}
-home: dict = {}           # host -> (pan, tilt)
-last_result: dict = {}    # host -> most recent StepResult (for the overlay)
-auto_manual: dict = {}    # host -> True while the *auto* override has paused tracking
-
-
-def public_state(h: str) -> str:
-    """What the operator should see: an auto-override pause reads as 'manual' too."""
-    return "manual" if auto_manual.get(h) and cam_state[h] == "tracking" else cam_state[h]
+loops: dict = {}          # only cameras that are currently armed
+home: dict = {}           # host -> (pan, tilt, zoom)
+limits: dict = {}         # host -> DEFAULT_LIMITS-shaped dict
+last_result: dict = {}
+auto_manual: dict = {}
+locked_on: dict = {}      # host -> True when following an operator-picked person
+_arm_lock = threading.Lock()
 
 
 def cid(host: str) -> str:
@@ -70,7 +75,6 @@ def cid(host: str) -> str:
 
 
 def notify_companion(host: str, state: str) -> None:
-    """Fire-and-forget: set Companion custom variable cam<id>. Never blocks tracking."""
     url = (f"{COMPANION_URL}/set/custom-variable/cam{cid(host)}"
            f"?value={urllib.parse.quote(state)}")
 
@@ -88,19 +92,28 @@ def set_state(host: str, state: str) -> None:
     notify_companion(host, state)
 
 
-# ---------------------------------------------------------------- home positions
-def load_homes() -> dict:
-    """host -> (pan, tilt, zoom). Older files stored only (pan, tilt); zoom becomes None."""
+def public_state(h: str) -> str:
+    st = cam_state.get(h, "offline")
+    if st == "tracking" and auto_manual.get(h):
+        return "manual"
+    if st == "tracking" and locked_on.get(h):
+        return "locked"
+    return st
+
+
+def _load_json(path: str) -> dict:
     try:
-        with open(HOMES_FILE) as f:
-            out = {}
-            for k, v in json.load(f).items():
-                pan, tilt = v[0], v[1]
-                zoom = v[2] if len(v) > 2 else None
-                out[k] = (pan, tilt, zoom)
-            return out
+        with open(path) as f:
+            return json.load(f)
     except Exception:
         return {}
+
+
+def load_homes() -> dict:
+    out = {}
+    for k, v in _load_json(HOMES_FILE).items():
+        out[k] = (v[0], v[1], v[2] if len(v) > 2 else None)
+    return out
 
 
 def save_homes() -> None:
@@ -115,35 +128,25 @@ def make_cfg(host: str):
     c = cfgmod.load("config.toml")
     c.camera.host, c.camera.backend, c.camera.scheme = host, "aw", "http"
     c.video.source = "rtsp"
-    c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"   # 640x360
+    c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
     c.video.width, c.video.height = 640, 360
     c.detect.backend, c.detect.model = "yolo", "yolov8n.pt"
     c.detect.scale_width, c.detect.imgsz = 0, 384
-    # "group": frame everyone on stage together (union box) instead of centering one
-    # presenter and pushing the other out of shot. Degrades to normal single-subject
-    # tracking when only one person is present.
     c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
-    c.track.group_max_gap = 0.5      # a lone crew member off to the side is excluded
+    c.track.group_max_gap = 0.5
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
-    # Headroom: hold a constant gap above the subject's head. Derived from their current
-    # size, so it stays right as they move downstage or as auto-zoom resizes them.
     c.track.headroom = 0.12
     c.track.filter_alpha, c.track.filter_beta = 0.5, 0.1
     c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 0.0
-    # AW-RP150 coexistence: pause tracking while the operator drives the panel.
     c.track.override_enabled = True
     c.track.override_cooldown_s = 3.0
-    c.track.override_poll_s = 0.15         # fast handover; still >> the 40ms head gap
-    c.track.override_pos_threshold = 0.01  # well above the ~0.001 readback noise
+    c.track.override_poll_s = 0.15
+    c.track.override_pos_threshold = 0.01
     c.controller.deadzone_x, c.controller.deadzone_y = 0.10, 0.12
     c.controller.max_pan, c.controller.max_tilt, c.controller.max_slew = 0.35, 0.25, 0.05
     c.controller.pan_kp, c.controller.pan_ki, c.controller.pan_kd = 0.9, 0.0, 0.08
     c.controller.tilt_kp, c.controller.tilt_ki, c.controller.tilt_kd = 0.7, 0.0, 0.08
     c.controller.ff_pan, c.controller.ff_tilt = 0.0, 0.0
-    # Zoom-to-fit: hold the subject/group at this fraction of frame. FrameError.size is
-    # max(height, width) fraction, so a pair standing APART (a wide, short box) correctly
-    # reads as "doesn't fit" and the shot widens to hold them both. Safe to leave on now
-    # that homing restores zoom. Gentle gain + a generous dead-zone so it can't pump.
     c.controller.target_size = 0.60
     c.controller.size_deadzone = 0.10
     c.controller.zoom_kp = 0.7
@@ -151,82 +154,143 @@ def make_cfg(host: str):
     return c
 
 
-saved_homes = load_homes()
-print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
-for h in HOSTS:
-    lp = None
-    for attempt in range(1, 4):
+def apply_limits(h: str) -> None:
+    """Bound this camera's travel around its home shot (real-position enforced)."""
+    lp = loops[h]
+    lim = limits.get(h, DEFAULT_LIMITS)
+    hp, ht, _ = home[h]
+    lp.pan_limits = (hp - lim["pan_range"], hp + lim["pan_range"])
+    lp.tilt_limits = (ht - lim["tilt_range"], ht + lim["tilt_range"])
+    lp.zoom_limits = tuple(lim["zoom"])
+    lp._limits_active = True
+
+
+def _arm(h: str, quiet: bool = False) -> bool:
+    """Build (or rebuild) a camera's tracking loop. Returns True if it came up."""
+    try:
+        lp = _make_loop(make_cfg(h))
+    except Exception as e:
+        if not quiet:
+            print(f"  cam {cid(h)} arm failed: {e}", flush=True)
+        return False
+    pos, zoom = lp.camera.query_position(), lp.camera.query_zoom()
+    if pos is None:
         try:
-            lp = _make_loop(make_cfg(h))
-            break
-        except Exception as e:
-            print(f"  cam {cid(h)} arm attempt {attempt}/3 failed: {e}", flush=True)
-            time.sleep(3)
-    if lp is None:
-        print(f"  cam {cid(h)} UNREACHABLE — skipping", flush=True)
-        continue
-    pos = lp.camera.query_position()
-    zoom = lp.camera.query_zoom()
-    # saved home wins; else the shot it is sitting on right now (pan, tilt AND zoom)
-    home[h] = saved_homes.get(h) or (pos[0], pos[1], zoom)
+            lp.source.close()
+        except Exception:
+            pass
+        return False
+    with _arm_lock:
+        home.setdefault(h, saved_homes.get(h) or (pos[0], pos[1], zoom))
+        loops[h] = lp
+        cam_lock.setdefault(h, threading.Lock())
+        apply_limits(h)
     for _ in range(2):
         lp.run_once()
     lp.camera.stop()
-    loops[h] = lp
-    cam_state[h] = "idle"
-    cam_lock[h] = threading.Lock()
     last_result[h] = None
-    src = "saved" if h in saved_homes else "current position"
-    print(f"  cam {cid(h)} ready (home={tuple(round(v,3) for v in home[h])} from {src})",
-          flush=True)
+    auto_manual[h] = False
+    locked_on[h] = False
+    set_state(h, "idle")
+    return True
+
+
+saved_homes = load_homes()
+limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
+
+print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
+for _h in HOSTS:
+    cam_state[_h] = "offline"
+    if _arm(_h):
+        lim = limits[_h]
+        print(f"  cam {cid(_h)} ready  home={tuple(round(v,3) for v in home[_h])}  "
+              f"limits: pan ±{lim['pan_range']} tilt ±{lim['tilt_range']} "
+              f"zoom {lim['zoom']}", flush=True)
+    else:
+        print(f"  cam {cid(_h)} OFFLINE — health monitor will keep retrying", flush=True)
 
 if not loops:
-    raise SystemExit("no cameras reachable — check the camera LAN (en7) and retry")
+    raise SystemExit("no cameras reachable — check the camera LAN (en7)")
 
-for _i, _h in enumerate(loops, 1):
+for _i, _h in enumerate(HOSTS, 1):     # buttons resolve even while a camera is offline
     ID_TO_HOST[cid(_h)] = _h
     ID_TO_HOST[str(_i)] = _h
 
 
+# ---------------------------------------------------------------- health / recovery
+def _teardown(h: str) -> None:
+    with _arm_lock:
+        lp = loops.pop(h, None)
+    if lp is not None:
+        try:
+            lp.camera.stop(); lp.source.close(); lp.camera.close()
+        except Exception:
+            pass
+    last_result[h] = None
+    set_state(h, "offline")
+
+
+def _health() -> None:
+    fails = {h: 0 for h in HOSTS}
+    while True:
+        time.sleep(HEALTH_PERIOD)
+        for h in HOSTS:
+            if h in loops:
+                if cam_state.get(h) == "homing":
+                    continue                       # homing already polls; don't crowd it
+                if loops[h].camera.query_position() is None:
+                    fails[h] += 1
+                    if fails[h] >= HEALTH_FAILS:
+                        print(f"cam {cid(h)} OFFLINE (no reply x{HEALTH_FAILS}) — "
+                              f"tearing down, will re-arm", flush=True)
+                        _teardown(h)
+                        fails[h] = 0
+                else:
+                    fails[h] = 0
+            else:
+                if _arm(h, quiet=True):            # came back on the LAN
+                    print(f"cam {cid(h)} RECOVERED — re-armed", flush=True)
+                    fails[h] = 0
+
+
+threading.Thread(target=_health, daemon=True).start()
+
+
 # ---------------------------------------------------------------- tracking workers
 def _worker(h: str) -> None:
-    lp = loops[h]
     while True:
-        if cam_state[h] == "tracking":
+        lp = loops.get(h)
+        if lp is not None and cam_state.get(h) == "tracking":
             try:
                 res = lp.run_once()
                 last_result[h] = res
-                # Auto-override backstop: only fires while we were holding still.
                 if res.manual != auto_manual.get(h, False):
                     auto_manual[h] = res.manual
                     notify_companion(h, "manual" if res.manual else "tracking")
                     print(f"cam {cid(h)} -> "
-                          + ("AUTO-MANUAL (uncommanded motion; tracking paused)"
-                             if res.manual else "tracking (manual released)"), flush=True)
+                          + ("AUTO-MANUAL (uncommanded motion; paused)" if res.manual
+                             else "tracking (manual released)"), flush=True)
             except Exception:
                 time.sleep(0.05)
         else:
-            # idle / homing / manual(TAKE): do not touch the camera at all.
             last_result[h] = None
-            auto_manual[h] = False
             time.sleep(0.05)
 
 
-for h in loops:
-    threading.Thread(target=_worker, args=(h,), daemon=True).start()
+for _h in HOSTS:
+    threading.Thread(target=_worker, args=(_h,), daemon=True).start()
 
 
 # ---------------------------------------------------------------- actions
 def _home_one(h: str) -> None:
-    cam = loops[h].camera
+    lp = loops.get(h)
+    if lp is None:
+        return
+    cam = lp.camera
     tp, tt, tz = home[h]
-    # Restore the shot's focal length first — absolute recall, so it lands exactly.
-    # Auto-zoom moves the lens while tracking, so returning pan/tilt alone would put the
-    # camera back on the right subject at the wrong zoom, quietly wrecking the operator's
-    # framing. This is what makes zoom-to-fit safe to leave on.
     if tz is not None:
         try:
-            cam.recall_zoom(tz)
+            cam.recall_zoom(tz)          # absolute — restores the shot's focal length
         except Exception:
             pass
     TOL = 0.006
@@ -253,25 +317,35 @@ def _home_one(h: str) -> None:
     print(f"cam {cid(h)} homed -> idle", flush=True)
 
 
+def _reset_loop(h: str) -> None:
+    lp = loops[h]
+    lp._suspend()
+    lp._last_step = None
+    lp._last_seen = None
+    lp.enabled = True
+
+
 def start_cam(h: str) -> str:
+    if h not in loops:
+        return "offline"
     with cam_lock[h]:
         if cam_state[h] != "idle":
             return cam_state[h]
-        lp = loops[h]
-        lp._suspend()
-        lp._last_step = None
-        lp._last_seen = None
-        lp.enabled = True
+        _reset_loop(h)
+        auto_manual[h] = False
         set_state(h, "tracking")
     print(f"cam {cid(h)} -> tracking", flush=True)
     return "tracking"
 
 
 def stop_cam(h: str) -> str:
+    if h not in loops:
+        return "offline"
     with cam_lock[h]:
         if cam_state[h] not in ("tracking", "manual"):
             return cam_state[h]
         set_state(h, "homing")
+    auto_cam(h)                                   # drop any operator lock
     time.sleep(0.2)
     loops[h].camera.stop()
     threading.Thread(target=_home_one, args=(h,), daemon=True).start()
@@ -280,50 +354,108 @@ def stop_cam(h: str) -> str:
 
 
 def toggle_cam(h: str) -> str:
+    if h not in loops:
+        return "offline"
     return stop_cam(h) if cam_state[h] in ("tracking", "manual") else start_cam(h)
 
 
 def take_cam(h: str) -> str:
-    """Operator TAKE: hand this camera to the RP150 instantly — no homing, no fight.
-
-    Tracking lets go and the head stays exactly where it is; we send one stop (to halt
-    our own motion) and then go completely silent, so the panel has the head to itself.
-    Press again to hand it back and resume tracking from wherever they left it.
-    """
+    """Operator TAKE: hand the camera to the RP150 — no homing, no fight."""
+    if h not in loops:
+        return "offline"
     with cam_lock[h]:
-        if cam_state[h] == "manual":                  # give it back
-            lp = loops[h]
-            lp._suspend()
-            lp._last_step = None
-            lp._last_seen = None
-            lp.enabled = True
+        if cam_state[h] == "manual":
+            _reset_loop(h)
             auto_manual[h] = False
             set_state(h, "tracking")
             print(f"cam {cid(h)} -> tracking (returned from operator)", flush=True)
             return "tracking"
         if cam_state[h] == "homing":
             return cam_state[h]
-        set_state(h, "manual")                        # take it (from tracking or idle)
-    time.sleep(0.2)                                   # let the worker finish its step
-    loops[h].camera.stop()                            # halt OUR motion, then stay silent
-    print(f"cam {cid(h)} -> MANUAL (operator has the camera; tracking off, no homing)",
-          flush=True)
+        set_state(h, "manual")
+    time.sleep(0.2)
+    loops[h].camera.stop()          # halt OUR motion, then stay silent
+    print(f"cam {cid(h)} -> MANUAL (operator has the camera)", flush=True)
     return "manual"
 
 
 def sethome_cam(h: str) -> str:
-    """Remember the camera's current SHOT — pan, tilt and zoom — as its home."""
+    """Store the current SHOT — pan, tilt and zoom — as home, and re-anchor the limits."""
+    if h not in loops:
+        return "offline"
     cam = loops[h].camera
     pos = cam.query_position()
     if pos is None:
-        return "error: no position"
+        return "error"
     zoom = cam.query_zoom()
     home[h] = (pos[0], pos[1], zoom)
     save_homes()
+    apply_limits(h)                 # limits are relative to home, so they move with it
     z = f"{zoom:.3f}" if zoom is not None else "n/a"
-    print(f"cam {cid(h)} home set -> pan={pos[0]:.3f} tilt={pos[1]:.3f} zoom={z}",
-          flush=True)
+    print(f"cam {cid(h)} home set -> pan={pos[0]:.3f} tilt={pos[1]:.3f} zoom={z}", flush=True)
     return f"home={pos[0]:.3f},{pos[1]:.3f},z={z}"
+
+
+def follow_cam(h: str, x: float, y: float) -> str:
+    """FOLLOW THAT PERSON: lock onto the subject nearest the clicked point.
+
+    No selection heuristic can know which of three people on a stage the operator wants.
+    Clicking says so directly: we pick the detection under the click and switch to
+    ``locked`` mode, which then tracks *that* box across frames by overlap.
+    """
+    if h not in loops:
+        return "offline"
+    lp = loops[h]
+    # Clicking a person on an IDLE camera should just work — but an idle loop isn't
+    # detecting, so there is nothing to click on yet. Start it and give detection a
+    # moment to produce candidates, then lock whoever was clicked.
+    if cam_state[h] == "idle":
+        start_cam(h)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            r = last_result.get(h)
+            if r is not None and r.candidates:
+                break
+            time.sleep(0.05)
+
+    res = last_result.get(h)
+    cands = list(res.candidates) if res is not None else []
+    if not cands:
+        return "no subjects detected"
+    fw, fh = lp.source.width, lp.source.height
+    px, py = x * fw, y * fh
+
+    def dist(b):
+        inside = (b.x <= px <= b.x + b.w) and (b.y <= py <= b.y + b.h)
+        d = ((b.cx - px) ** 2 + (b.cy - py) ** 2) ** 0.5
+        return (0 if inside else 1, d)          # prefer a box you actually clicked in
+
+    pick = min(cands, key=dist)
+    with cam_lock[h]:
+        lp._locked = pick
+        lp.target_mode = "locked"
+        locked_on[h] = True
+        if cam_state[h] == "idle":
+            _reset_loop(h)
+            lp._locked = pick
+            lp.target_mode = "locked"
+            set_state(h, "tracking")
+    print(f"cam {cid(h)} -> FOLLOW picked subject at "
+          f"({pick.cx:.0f},{pick.cy:.0f}) of {len(cands)}", flush=True)
+    return "locked"
+
+
+def auto_cam(h: str) -> str:
+    """Release an operator lock: back to automatic group framing."""
+    if h not in loops:
+        return "offline"
+    lp = loops[h]
+    lp.target_mode = "group"
+    lp._locked = None
+    if locked_on.get(h):
+        print(f"cam {cid(h)} -> AUTO (lock released)", flush=True)
+    locked_on[h] = False
+    return "auto"
 
 
 # ---------------------------------------------------------------- dashboard
@@ -331,21 +463,23 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
 <style>
  body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
  h1{font-size:16px;margin:10px 14px;font-weight:600}
+ h1 span{color:#777;font-weight:400}
  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px;padding:0 10px 14px}
  .tile{background:#000;border:1px solid #333;border-radius:8px;overflow:hidden}
- .tile img{width:100%;display:block;background:#000}
+ .tile img{width:100%;display:block;background:#000;cursor:crosshair}
  .bar{display:flex;align-items:center;gap:8px;padding:7px 10px;background:#1a1a1a}
  .name{font-weight:600}
  .badge{font-size:11px;padding:2px 8px;border-radius:99px;text-transform:uppercase;letter-spacing:.04em}
  .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
  .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
+ .locked{background:#7d3fbf;color:#fff}.offline{background:#8a1f1f;color:#fff}
  .sp{flex:1}
  button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;
         padding:4px 10px;cursor:pointer;font-size:12px}
  button:hover{background:#383838}
 </style>
-<h1>PTZ Tracker — live multiview <span style="color:#777;font-weight:400">
-(overlay shows detection box, aim point &amp; tracking zone while tracking)</span></h1>
+<h1>PTZ Tracker — live multiview
+  <span>· click a person in any tile to FOLLOW them · AUTO returns to group framing</span></h1>
 <div class=grid id=g></div>
 <script>
 const cams = CAMS;
@@ -353,17 +487,25 @@ const g = document.getElementById('g');
 for (const c of cams) {
   g.insertAdjacentHTML('beforeend', `
    <div class=tile>
-     <img src="/preview/${c}">
+     <img src="/preview/${c}" id="img${c}" title="click a person to follow them"
+          onclick="follow(event, '${c}')">
      <div class=bar>
        <span class=name>CAM ${c}</span>
        <span class="badge idle" id="s${c}">idle</span>
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
-       <button onclick="fetch('/take/${c}')">TAKE (RP150)</button>
-       <button onclick="if(confirm('Set CAM ${c} home to its current position?'))
+       <button onclick="fetch('/auto/${c}')">Auto</button>
+       <button onclick="fetch('/take/${c}')">TAKE</button>
+       <button onclick="if(confirm('Set CAM ${c} home to its current shot?'))
                         fetch('/sethome/${c}')">Set Home</button>
      </div>
    </div>`);
+}
+function follow(ev, c){
+  const r = ev.target.getBoundingClientRect();
+  const x = (ev.clientX - r.left) / r.width;
+  const y = (ev.clientY - r.top) / r.height;
+  fetch(`/follow/${c}?x=${x.toFixed(4)}&y=${y.toFixed(4)}`);
 }
 async function poll(){
   try{
@@ -398,22 +540,23 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _mjpeg(self, h: str) -> None:
-        """Stream this camera: live frame, with the tracking overlay while tracking."""
         self.send_response(200)
         self.send_header("Age", "0")
         self.send_header("Cache-Control", "no-cache, private")
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.end_headers()
-        lp = loops[h]
         period = 1.0 / PREVIEW_FPS
         try:
             while True:
                 t0 = time.monotonic()
-                res = last_result.get(h)
-                if res is not None and res.frame is not None:
-                    img = draw_overlay(res.frame, res, None, 0.0, lp.roi)  # tracking view
-                else:
-                    img = lp.source.read()                                 # idle: raw feed
+                lp = loops.get(h)
+                img = None
+                if lp is not None:
+                    res = last_result.get(h)
+                    if res is not None and res.frame is not None:
+                        img = draw_overlay(res.frame, res, None, 0.0, lp.roi)
+                    else:
+                        img = lp.source.read()
                 if img is not None:
                     ok, buf = cv2.imencode(".jpg", img,
                                            [int(cv2.IMWRITE_JPEG_QUALITY), 70])
@@ -427,15 +570,17 @@ class Handler(BaseHTTPRequestHandler):
                 if slack > 0:
                     time.sleep(slack)
         except (BrokenPipeError, ConnectionResetError, OSError):
-            pass  # browser closed the tab
+            pass
 
     def _route(self) -> None:
-        parts = self.path.split("?")[0].strip("/").split("/")
+        parsed = urllib.parse.urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        q = urllib.parse.parse_qs(parsed.query)
         cmd = parts[0] if parts else ""
         arg = parts[1] if len(parts) > 1 else None
 
         if cmd in ("", "dashboard"):
-            ids = json.dumps([cid(h) for h in loops])
+            ids = json.dumps([cid(h) for h in HOSTS])
             return self._ok(DASH_HTML.replace("CAMS", ids), "text/html; charset=utf-8")
 
         if cmd == "preview":
@@ -446,13 +591,23 @@ class Handler(BaseHTTPRequestHandler):
             if arg:
                 h = ID_TO_HOST.get(arg)
                 return self._ok("state=" + public_state(h)) if h else self._not_found()
-            return self._ok("\n".join(f"{cid(h)}:{public_state(h)}" for h in loops))
+            return self._ok("\n".join(f"{cid(h)}:{public_state(h)}" for h in HOSTS))
 
-        if cmd in ("start", "stop", "toggle", "sethome", "take"):
+        if cmd == "follow":
+            h = ID_TO_HOST.get(arg or "")
+            if not h:
+                return self._not_found()
+            try:
+                x = float(q.get("x", ["0.5"])[0]); y = float(q.get("y", ["0.5"])[0])
+            except ValueError:
+                return self._not_found()
+            return self._ok(f"{arg}:{follow_cam(h, x, y)}")
+
+        if cmd in ("start", "stop", "toggle", "sethome", "take", "auto"):
             fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam,
-                  "sethome": sethome_cam, "take": take_cam}[cmd]
+                  "sethome": sethome_cam, "take": take_cam, "auto": auto_cam}[cmd]
             if arg is None:
-                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in loops))
+                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in HOSTS))
             h = ID_TO_HOST.get(arg)
             return self._ok(f"{arg}:{fn(h)}") if h else self._not_found()
 
@@ -466,12 +621,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    for _h in loops:
-        notify_companion(_h, "idle")
+    for _h in HOSTS:
+        notify_companion(_h, public_state(_h))
     print(f"READY — control on :{PORT}   dashboard: http://localhost:{PORT}/dashboard",
           flush=True)
-    print("  per-cam: /toggle/<id>  /sethome/<id>  /start/<id>  /stop/<id>", flush=True)
-    print("  all:     /start /stop /sethome     status: /status  /status/<id>", flush=True)
-    print("  AW-RP150 manual override: ENABLED (tracking pauses while you drive)",
+    print("  per-cam: /toggle /take /sethome /follow?x=&y= /auto   (id = octet or 1-5)",
+          flush=True)
+    print(f"  health monitor: every {HEALTH_PERIOD:.0f}s, auto re-arms a dropped camera",
+          flush=True)
+    print("  soft limits: enforced on REAL camera position, anchored to each home shot",
           flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
