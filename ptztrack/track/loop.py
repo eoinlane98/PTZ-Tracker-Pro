@@ -14,12 +14,13 @@ no camera, video, or wall clock.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..models import Box, FrameError, PanTiltZoom
 from .controller import TrackController
 from .filter import AlphaBetaTracker
-from .limits import soft_limit
+from .limits import ramp_axis, soft_limit
+from . import reid
 from .select import filter_candidates, keep_lock, pick_target
 
 
@@ -37,12 +38,18 @@ class StepResult:
     velocity: tuple[float, float] = (0.0, 0.0)
     aim: tuple[float, float] = (0.5, 0.5)
     detected: bool = False      # was a fresh detection made on this step?
+    # Every in-zone candidate from the last detection, not just the chosen one. Lets a
+    # UI offer "follow *that* person" — no selection heuristic can decide which of three
+    # people on a stage the operator actually wants.
+    candidates: list = field(default_factory=list)
 
 
 class TrackingLoop:
     def __init__(self, source, detector, controller: TrackController, camera, *,
-                 aim_x: float = 0.5, aim_y: float = 0.45,
-                 target_mode: str = "most_central", lost_grace_s: float = 0.6,
+                 aim_x: float = 0.5, aim_y: float = 0.45, headroom: float = 0.0,
+                 target_mode: str = "most_central", group_max_gap: float = 0.5,
+                 group_min_rel_size: float = 0.5,
+                 lost_grace_s: float = 0.6,
                  lead_gain: float = 0.0, detect_hz: float = 0.0,
                  filter_alpha: float = 0.5, filter_beta: float = 0.2,
                  roi: tuple[float, float, float, float] | None = None,
@@ -51,6 +58,10 @@ class TrackingLoop:
                  tilt_limits: tuple[float, float] = (-1.0, 1.0),
                  limit_margin: float = 0.15,
                  limit_pan_rate: float = 0.6, limit_tilt_rate: float = 0.5,
+                 zoom_limits: tuple[float, float] = (0.0, 1.0),
+                 reid_min_score: float = 0.55, reid_appearance_w: float = 0.65,
+                 reid_search: float = 0.5,
+                 read_position=None, read_zoom=None, limit_poll_s: float = 0.3,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
         self.detector = detector
@@ -59,6 +70,9 @@ class TrackingLoop:
         self.aim_x = aim_x
         self.aim_y = aim_y
         self.target_mode = target_mode
+        self.group_max_gap = group_max_gap
+        self.group_min_rel_size = group_min_rel_size
+        self.headroom = headroom
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
         self.roi = roi
@@ -68,7 +82,19 @@ class TrackingLoop:
         self.limit_margin = limit_margin
         self.limit_pan_rate = limit_pan_rate
         self.limit_tilt_rate = limit_tilt_rate
-        self._limits_active = pan_limits != (-1.0, 1.0) or tilt_limits != (-1.0, 1.0)
+        self.zoom_limits = zoom_limits
+        self._limits_active = (pan_limits != (-1.0, 1.0) or tilt_limits != (-1.0, 1.0)
+                               or zoom_limits != (0.0, 1.0))
+        # Soft limits work off the camera's REAL reported position when we can read it.
+        # Integrating our own commands (the fallback) drifts badly: the AW speed curve is
+        # very non-linear, so a single limit_*_rate cannot model it, and the error
+        # accumulates over a show until the limits guard the wrong place.
+        self.read_position = read_position
+        self.read_zoom = read_zoom
+        self._limit_poll_s = limit_poll_s
+        self._last_limit_poll: float | None = None
+        self._real_pt: tuple[float, float] | None = None
+        self._real_zoom: float | None = None
         self._est_pan = 0.0   # normalized position estimate for soft limits
         self._est_tilt = 0.0
         self.override = override
@@ -82,30 +108,109 @@ class TrackingLoop:
         self._last_detect_t: float | None = None
         self._last_size: tuple[float, float, float] = (0.0, 0.0, 1.0)
         self._last_step: float | None = None
+        self._candidates: list[Box] = []
+        self.reid_min_score = reid_min_score
+        self.reid_appearance_w = reid_appearance_w
+        self.reid_search = reid_search
+        self._lock_desc = None      # appearance of the person we were told to follow
+        self.lock_score = 0.0       # confidence in the current match (for the UI)
 
-    def _select(self, boxes: list[Box], fw: int, fh: int) -> Box | None:
+    def lock_on(self, box: Box) -> None:
+        """Follow this specific person. Their appearance is captured on the next frame."""
+        self._locked = box
+        self._lock_desc = None
+        self.lock_score = 0.0
+        self.target_mode = "locked"
+
+    def release_lock(self) -> None:
+        self._locked = None
+        self._lock_desc = None
+        self.lock_score = 0.0
+
+    def _select(self, boxes: list[Box], fw: int, fh: int, frame=None) -> Box | None:
+        if self.target_mode == "locked" and frame is not None:
+            # Capture the appearance of the person the operator picked.
+            if self._lock_desc is None and self._locked is not None:
+                self._lock_desc = reid.descriptor(frame, self._locked)
+            if self._lock_desc is not None:
+                # Where the filter thinks our subject is. None once the track has lapsed
+                # (occluded, or off frame) — then re-id runs on appearance alone, which is
+                # what lets us pick them up again wherever they reappear.
+                predicted = None
+                if self.filter.initialized and self._last_seen is not None:
+                    px, py = self.filter.estimate()
+                    predicted = (px * fw, py * fh)
+                pick, score = reid.match(
+                    boxes, self._lock_desc, frame, fw, predicted,
+                    min_score=self.reid_min_score,
+                    appearance_w=self.reid_appearance_w,
+                    search=self.reid_search)
+                self.lock_score = score
+                if pick is not None:
+                    # Only adapt the descriptor when we are sure — an appearance model that
+                    # updates on a shaky match drifts onto the wrong person one frame at a
+                    # time, which is precisely what we are trying to prevent.
+                    if score >= self.reid_min_score + 0.15:
+                        self._lock_desc = reid.blend(
+                            self._lock_desc, reid.descriptor(frame, pick))
+                # None => nobody here is confidently our subject. Follow NOBODY rather than
+                # snapping to a stranger; the filter coasts and we re-acquire on appearance.
+                return pick
+        return self._select_geometric(boxes, fw, fh)
+
+    def _select_geometric(self, boxes: list[Box], fw: int, fh: int) -> Box | None:
         if self.target_mode == "locked" and self._locked is not None:
             cont = keep_lock(self._locked, boxes)
             if cont is not None:
                 return cont
         return pick_target(boxes, fw, fh, mode=self.target_mode,
-                           aim_x=self.aim_x, aim_y=self.aim_y)
+                           aim_x=self.aim_x, aim_y=self.aim_y,
+                           group_max_gap=self.group_max_gap,
+                           group_min_rel_size=self.group_min_rel_size)
 
     def _suspend(self) -> None:
         self.controller.reset()
         self.filter.reset()
         self._locked = None
 
+    def _limit_position(self, now: float, dt: float, cmd: PanTiltZoom) -> tuple[float, float]:
+        """Camera pan/tilt for the limit check — real position if we can read it.
+
+        Falls back to integrating our own commands, which is only a rough guide: the AW
+        speed curve is steeply non-linear, so no single ``limit_*_rate`` models it and the
+        error accumulates. Reading ``#PTD`` keeps the guard honest over a long show.
+        """
+        if self.read_position is not None:
+            due = (self._last_limit_poll is None
+                   or (now - self._last_limit_poll) >= self._limit_poll_s)
+            if due:
+                self._last_limit_poll = now
+                pos = self.read_position()
+                if pos is not None:
+                    self._real_pt = pos
+                if self.read_zoom is not None:
+                    z = self.read_zoom()
+                    if z is not None:
+                        self._real_zoom = z
+            if self._real_pt is not None:
+                return self._real_pt
+        self._est_pan = _clamp(self._est_pan + cmd.pan * self.limit_pan_rate * dt, -1.0, 1.0)
+        self._est_tilt = _clamp(self._est_tilt + cmd.tilt * self.limit_tilt_rate * dt,
+                                -1.0, 1.0)
+        return self._est_pan, self._est_tilt
+
     def _drive(self, cmd: PanTiltZoom, dt: float) -> PanTiltZoom:
-        """Apply pan/tilt soft limits, send to the camera, and update the position
-        estimate. Returns the (possibly limited) command actually sent."""
+        """Apply soft limits, send to the camera. Returns the command actually sent."""
         if self._limits_active:
-            cmd = soft_limit(cmd, self._est_pan, self._est_tilt,
+            now = self.clock()
+            pan_pos, tilt_pos = self._limit_position(now, dt, cmd)
+            cmd = soft_limit(cmd, pan_pos, tilt_pos,
                              self.pan_limits, self.tilt_limits, self.limit_margin)
-            self._est_pan = _clamp(self._est_pan + cmd.pan * self.limit_pan_rate * dt,
-                                   -1.0, 1.0)
-            self._est_tilt = _clamp(self._est_tilt + cmd.tilt * self.limit_tilt_rate * dt,
-                                    -1.0, 1.0)
+            if self._real_zoom is not None and self.zoom_limits != (0.0, 1.0):
+                zlo, zhi = self.zoom_limits
+                cmd = PanTiltZoom(cmd.pan, cmd.tilt,
+                                  ramp_axis(cmd.zoom, self._real_zoom, zlo, zhi,
+                                            self.limit_margin))
         self.camera.drive(cmd)
         return cmd
 
@@ -127,7 +232,8 @@ class TrackingLoop:
         if frame is not None and self._detection_due(now):
             boxes = filter_candidates(self.detector.detect(frame), fw, fh,
                                       roi=self.roi, max_h=self.max_box_height)
-            detected = self._select(boxes, fw, fh)
+            self._candidates = boxes
+            detected = self._select(boxes, fw, fh, frame)
             if detected is not None:
                 dt_det = dt if self._last_detect_t is None else max(1e-3, now - self._last_detect_t)
                 self.filter.update(detected.cx / fw, detected.cy / fh, dt_det)
@@ -141,7 +247,8 @@ class TrackingLoop:
             self._suspend()
             return StepResult(target=None, command=PanTiltZoom(0.0, 0.0, 0.0),
                               found=False, manual=manual, frame=frame,
-                              aim=(self.aim_x, self.aim_y), detected=detected is not None)
+                              aim=(self.aim_x, self.aim_y), detected=detected is not None,
+                              candidates=list(self._candidates))
 
         # Predict the estimate forward every control step (smooth between detections).
         self.filter.predict(dt)
@@ -155,14 +262,28 @@ class TrackingLoop:
             w, h, score = self._last_size
             est = Box(px * fw - w / 2, py * fh - h / 2, w, h, score)
             vx, vy = self.filter.velocity()
+            # Headroom mode: put the subject's HEAD a fixed distance below the top of
+            # frame, so the aim point follows their size. A fixed aim_y centres the
+            # *box*, so headroom drifts as the subject grows or shrinks (walking
+            # downstage, or auto-zoom resizing them); deriving it from the box height
+            # holds the gap above their head constant.
+            base_y = (self.headroom + (h / fh) / 2.0) if self.headroom > 0.0 else self.aim_y
             aim_x = _clamp(self.aim_x - self.lead_gain * vx, 0.15, 0.85)
-            aim_y = _clamp(self.aim_y - self.lead_gain * vy, 0.15, 0.85)
+            aim_y = _clamp(base_y - self.lead_gain * vy, 0.15, 0.85)
             cmd = self.controller.update(
                 FrameError.from_box(est, fw, fh, aim_x, aim_y), dt, vel=(vx, vy))
+            # Headroom guard: never zoom further IN while the subject's head is riding the
+            # top of frame. Tilt needs a dead-zone (without one it bobs on every step a
+            # presenter takes), but zooming in grows the subject faster than that dead-zone
+            # lets tilt respond — so the head climbs out of frame and gets cropped. Holding
+            # the zoom lets tilt catch up. A slightly loose shot always beats a cropped head.
+            if self.headroom > 0.0 and cmd.zoom > 0.0 and (est.y / fh) < self.headroom * 0.6:
+                cmd = PanTiltZoom(cmd.pan, cmd.tilt, 0.0)
             cmd = self._drive(cmd, dt)
             return StepResult(target=est, command=cmd, found=True, frame=frame,
                               velocity=(vx, vy), aim=(aim_x, aim_y),
-                              detected=detected is not None)
+                              detected=detected is not None,
+                              candidates=list(self._candidates))
 
         # Lost beyond the grace window: coast to a stop and clear the track.
         cmd = self.controller.coast_to_stop()
@@ -170,7 +291,8 @@ class TrackingLoop:
         self._locked = None
         cmd = self._drive(cmd, dt)
         return StepResult(target=None, command=cmd, found=False, frame=frame,
-                          aim=(self.aim_x, self.aim_y), detected=detected is not None)
+                          aim=(self.aim_x, self.aim_y), detected=detected is not None,
+                          candidates=list(self._candidates))
 
     def run(self, hz: float = 20.0, max_steps: int | None = None, on_step=None) -> None:
         period = 1.0 / hz if hz > 0 else 0.0

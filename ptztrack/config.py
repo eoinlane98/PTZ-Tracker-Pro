@@ -22,8 +22,8 @@ class CameraConfig:
 
 @dataclass
 class VideoConfig:
-    source: str = "synthetic"      # "capture" | "file" | "synthetic"
-    device: str = "0"              # capture device index, or file path / stream URL
+    source: str = "synthetic"      # "capture" | "file" | "rtsp" | "synthetic"
+    device: str = "0"              # capture device index, file path, or rtsp:// URL
     width: int = 1280
     height: int = 720
     fps: float = 30.0
@@ -36,13 +36,30 @@ class DetectConfig:
     min_score: float = 0.4
     classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
     scale_width: int = 0           # detect on a frame downscaled to this width (0=off)
+    imgsz: int = 0                 # YOLO inference input size (0=default 640; smaller=faster,
+                                   # lower accuracy — lets more detectors share a CPU)
 
 
 @dataclass
 class TrackConfig:
     aim_x: float = 0.5             # desired subject position (fraction of frame)
     aim_y: float = 0.45            # slightly above center keeps a standing subject framed
-    target_mode: str = "most_central"  # "largest" | "most_central" | "locked"
+    # Headroom: hold the space above the subject's head at this fraction of frame
+    # height. When > 0 it *replaces* aim_y, deriving the aim point from the subject's
+    # current size — so headroom stays correct as they walk closer/further or as
+    # auto-zoom resizes them, which a fixed aim_y cannot do. 0 = off (use aim_y).
+    headroom: float = 0.0
+    target_mode: str = "most_central"  # "largest" | "most_central" | "locked" | "group"
+    # "group": frame everyone on stage as a pair/ensemble (union box) rather than
+    # centering one person and pushing the others out of frame. Subjects separated from
+    # the cluster by more than this fraction of frame width are left out (a lone crew
+    # member at the edge can't drag the shot); >= 1.0 groups everything in the zone.
+    group_max_gap: float = 0.5
+    # A subject must be at least this fraction of the biggest subject's height to join
+    # the group. People sharing a stage are at a similar depth and so look a similar
+    # size. LOWER it for a big ensemble: the back rows are genuinely further away and
+    # smaller, and a strict threshold would crop them out of their own group shot.
+    group_min_rel_size: float = 0.5
     # tracking zone: only track subjects whose center is inside this rectangle
     # (fractions of frame: x0, y0, x1, y1). Use it to exclude foreground audience /
     # off-stage areas. Full frame = no restriction.
@@ -57,6 +74,9 @@ class TrackConfig:
     pan_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
     tilt_limits: list[float] = field(default_factory=lambda: [-1.0, 1.0])
     limit_margin: float = 0.15
+    # Zoom soft limits (normalized 0=wide .. 1=tele). Stops auto-zoom running to an
+    # unusable extreme if it ever locks onto the wrong thing. (0.0, 1.0) = no limit.
+    zoom_limits: list[float] = field(default_factory=lambda: [0.0, 1.0])
     limit_pan_rate: float = 0.6
     limit_tilt_rate: float = 0.5
     lost_grace_s: float = 0.6      # keep last command this long after losing subject

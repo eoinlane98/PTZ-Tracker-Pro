@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 yolo = ["ultralytics>=8.0"]
+rtsp = ["av>=11"]   # network/IP video (RTSP) via PyAV's bundled FFmpeg
 dev = ["pytest>=8.0"]
 
 [project.scripts]

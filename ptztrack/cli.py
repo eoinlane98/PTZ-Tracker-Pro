@@ -33,6 +33,11 @@ def build_source(cfg: Config, camera):
 
         return OpenCVCapture(cfg.video.device, cfg.video.width, cfg.video.height,
                              cfg.video.fps)
+    if s == "rtsp":
+        from .video.rtsp import PyAVCapture
+
+        return PyAVCapture(cfg.video.device, cfg.video.width, cfg.video.height,
+                           cfg.video.fps)
     raise SystemExit(f"unknown video.source: {s!r}")
 
 
@@ -49,7 +54,8 @@ def build_detector(cfg: Config):
     elif b == "yolo":
         from .detect.yolo import YoloDetector
 
-        det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes)
+        det = YoloDetector(cfg.detect.model, cfg.detect.min_score, cfg.detect.classes,
+                           imgsz=cfg.detect.imgsz)
     else:
         raise SystemExit(f"unknown detect.backend: {b!r}")
 
@@ -89,14 +95,19 @@ def _make_loop(cfg: Config) -> TrackingLoop:
     controller = TrackController(cfg.controller)
     return TrackingLoop(
         source, detector, controller, camera,
-        aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y,
-        target_mode=cfg.track.target_mode, lost_grace_s=cfg.track.lost_grace_s,
+        aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, headroom=cfg.track.headroom,
+        target_mode=cfg.track.target_mode, group_max_gap=cfg.track.group_max_gap,
+        group_min_rel_size=cfg.track.group_min_rel_size,
+        lost_grace_s=cfg.track.lost_grace_s,
         lead_gain=cfg.track.lead_gain, detect_hz=cfg.track.detect_hz,
         filter_alpha=cfg.track.filter_alpha, filter_beta=cfg.track.filter_beta,
         roi=roi_tuple(cfg), max_box_height=cfg.track.max_box_height,
         pan_limits=tuple(cfg.track.pan_limits), tilt_limits=tuple(cfg.track.tilt_limits),
         limit_margin=cfg.track.limit_margin,
         limit_pan_rate=cfg.track.limit_pan_rate, limit_tilt_rate=cfg.track.limit_tilt_rate,
+        zoom_limits=tuple(cfg.track.zoom_limits),
+        read_position=getattr(camera, 'query_position', None),
+        read_zoom=getattr(camera, 'query_zoom', None),
         override=build_override(cfg, camera),
     )
 

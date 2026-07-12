@@ -44,11 +44,61 @@ def _dist2_to_aim(b: Box, fw: int, fh: int, aim_x: float, aim_y: float) -> float
     return dx * dx + dy * dy
 
 
-def pick_target(boxes: list[Box], frame_w: int, frame_h: int, *,
-                mode: str = "most_central", aim_x: float = 0.5,
-                aim_y: float = 0.5) -> Box | None:
+def group_box(boxes: list[Box], frame_w: int, max_gap: float = 0.5,
+              min_rel_size: float = 0.5) -> Box | None:
+    """Union box around the cluster of people to frame together (``group`` mode).
+
+    Two presenters on a stage should be framed as a *pair*, not one centered and the
+    other shoved out of frame. So we take the union of the subjects rather than picking
+    one: the union's center becomes the aim point, and its extent drives zoom.
+
+    Two guards keep a bystander from wrecking the shot, and both are needed:
+
+    * ``min_rel_size`` — a subject must be at least this fraction of the biggest
+      subject's height to join. People sharing a stage are at a similar depth and so
+      look a similar size; someone noticeably smaller is further away (crew at the back
+      or off to the side), not part of the act.
+    * ``max_gap`` — horizontal gap to the cluster, as a fraction of frame width.
+
+    Size is what does the real work here, because gap alone cannot tell a far-off crew
+    member from a presenter who has simply walked to the other side of the stage — the
+    bystander may well be the *closer* of the two. ``max_gap >= 1`` groups everything
+    that passes the size test.
+    """
     if not boxes:
         return None
+    biggest = max(boxes, key=lambda b: b.area)
+    peers = [b for b in boxes if b.h >= min_rel_size * biggest.h]
+
+    ordered = sorted(peers, key=lambda b: b.cx)
+    anchor = max(range(len(ordered)), key=lambda i: ordered[i].area)
+    gap = max_gap * frame_w
+    lo = hi = anchor
+    x0, x1 = ordered[anchor].x, ordered[anchor].x + ordered[anchor].w
+    while lo > 0 and x0 - (ordered[lo - 1].x + ordered[lo - 1].w) <= gap:
+        lo -= 1
+        x0 = min(x0, ordered[lo].x)
+    while hi < len(ordered) - 1 and ordered[hi + 1].x - x1 <= gap:
+        hi += 1
+        x1 = max(x1, ordered[hi].x + ordered[hi].w)
+
+    members = ordered[lo:hi + 1]
+    gx0 = min(b.x for b in members)
+    gy0 = min(b.y for b in members)
+    gx1 = max(b.x + b.w for b in members)
+    gy1 = max(b.y + b.h for b in members)
+    score = max(b.score for b in members)
+    return Box(x=gx0, y=gy0, w=gx1 - gx0, h=gy1 - gy0, score=score)
+
+
+def pick_target(boxes: list[Box], frame_w: int, frame_h: int, *,
+                mode: str = "most_central", aim_x: float = 0.5,
+                aim_y: float = 0.5, group_max_gap: float = 0.5,
+                group_min_rel_size: float = 0.5) -> Box | None:
+    if not boxes:
+        return None
+    if mode == "group":
+        return group_box(boxes, frame_w, group_max_gap, group_min_rel_size)
     if mode == "largest":
         return max(boxes, key=lambda b: b.area)
     # most_central (and the initial pick for locked)
