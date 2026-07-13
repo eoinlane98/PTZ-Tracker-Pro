@@ -16,3 +16,4 @@ yolov8n.mlpackage/
 yolov8n_openvino_model/
 yolov8n-pose.onnx
 yolov8n-pose.pt
+learned_framing.json

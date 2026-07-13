@@ -76,6 +76,7 @@ LIMITS_FILE = "camera_limits.json"
 SHOTS_FILE = "camera_shots.json"
 SHOT_NAMES = ["WIDE", "MED", "TIGHT"]   # three stored shots per camera
 SHOT_SPEED = 0x0F                       # absolute-recall speed (smooth, not a snap)
+LEARNED_FILE = "learned_framing.json"   # a framing rule copied from a shot YOU dialled in
 PREVIEW_FPS = 8
 HEALTH_PERIOD = 10.0      # seconds between health checks
 HEALTH_FAILS = 3          # consecutive failed position queries before we call it dead
@@ -363,6 +364,16 @@ def ensure_model(src: str, path: str, imgsz: int) -> str:
 MODEL = ensure_model("yolov8n.pt", "yolov8n.onnx", 384)
 POSE_MODEL = ensure_model("yolov8n-pose.pt", "yolov8n-pose.onnx", 384)
 
+learned = _load_json(LEARNED_FILE)
+if learned.get("cut"):
+    # A framing rule the operator taught us beats a textbook proportion. Measured on this
+    # rig, their "perfect cowboy" cuts at the HIPS (~0.53), not the belly button (0.42) the
+    # defaults assume — so their taste is looser than the book, and the book loses.
+    PROFILES["COWBOY"]["headroom"] = learned["headroom"]
+    PROFILES["COWBOY"]["cut"] = learned["cut"]
+    print(f"learned framing in use: headroom={learned['headroom']:.3f} "
+          f"cut={learned['cut']:.3f}", flush=True)
+
 saved_homes = load_homes()
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
 _saved_shots = _load_json(SHOTS_FILE)
@@ -611,6 +622,87 @@ def take_cam(h: str) -> str:
     return "manual"
 
 
+# ---------------------------------------------------------------- learn a framing
+_measure_pose = None    # built lazily; only used to read a reference shot
+
+
+def _measure_framing(h: str):
+    """Measure the shot this camera is currently holding, in body proportions.
+
+    Returns the headroom above the head and WHERE ON THE BODY the bottom edge cuts — both
+    as fractions — by using the shoulder ruler to infer the subject's full height even
+    though most of them is out of frame.
+    """
+    global _measure_pose
+    lp = loops.get(h)
+    if lp is None:
+        return None
+    frame = lp.source.read()
+    if frame is None:
+        return None
+    if _measure_pose is None:
+        from ptztrack.detect.pose import PoseDetector
+        _measure_pose = PoseDetector(POSE_MODEL, 0.4, imgsz=640)
+    boxes = _measure_pose.detect(frame)
+    if not boxes:
+        return None
+    fh = lp.source.height
+    b = max(boxes, key=lambda x: x.area)
+    span = framing.shoulder_span(b, fh)
+    if not span:
+        return None
+    body = (span * fh) / framing.SHOULDER_DEPTH      # full standing height, in pixels
+    return {"headroom": max(0.0, b.y / fh), "cut": (fh - b.y) / body}
+
+
+def save_learned() -> None:
+    try:
+        with open(LEARNED_FILE, "w") as f:
+            json.dump(learned, f, indent=2)
+    except Exception as e:
+        print(f"could not save learned framing: {e}", flush=True)
+
+
+def learn_framing(h: str | None = None) -> str:
+    """Copy the framing of a shot the operator has already dialled in, and adopt it.
+
+    Point a camera at someone and frame it exactly as you want it, then press this: the
+    shot is measured in BODY PROPORTIONS (headroom, and where the bottom edge cuts the
+    body), so the same look transfers to any other subject at any distance — a tall person
+    and a short one both get cut at the same point on THEIR body, not at the same pixel.
+    """
+    hosts = [h] if h else list(loops)
+    samples = []
+    for x in hosts:
+        m = _measure_framing(x)
+        # Reject anything that is not actually a body-cropping shot: a wide shot with the
+        # whole person in it measures a "cut" past their feet and would teach nonsense.
+        if m and 0.25 <= m["cut"] <= 0.80 and m["headroom"] < 0.35:
+            samples.append(m)
+    if not samples:
+        return "no usable reference shot (need a framed-up subject, body cropped)"
+
+    learned["headroom"] = round(sum(s["headroom"] for s in samples) / len(samples), 3)
+    learned["cut"] = round(sum(s["cut"] for s in samples) / len(samples), 3)
+    save_learned()
+    PROFILES["COWBOY"]["headroom"] = learned["headroom"]
+    PROFILES["COWBOY"]["cut"] = learned["cut"]
+    for x in loops:                       # re-apply to anything already framing this way
+        if cam_mode.get(x) == "COWBOY":
+            set_mode(x, "COWBOY")
+    _quiet_get(f"{COMPANION_URL}/set/custom-variable/framing"
+               f"?value=hr{learned['headroom']:.2f}/cut{learned['cut']:.2f}")
+    print(f"LEARNED framing from {len(samples)} shot(s): headroom={learned['headroom']:.3f} "
+          f"cut={learned['cut']:.3f} ({_cut_name(learned['cut'])})", flush=True)
+    return (f"learned headroom={learned['headroom']:.3f} cut={learned['cut']:.3f} "
+            f"({_cut_name(learned['cut'])}) from {len(samples)} shot(s)")
+
+
+def _cut_name(cut: float) -> str:
+    return ("chest" if cut < 0.36 else "navel" if cut < 0.47 else
+            "hips" if cut < 0.58 else "mid-thigh" if cut < 0.68 else "knees")
+
+
 # ---------------------------------------------------------------- stored shots
 def save_shots() -> None:
     try:
@@ -843,7 +935,9 @@ for (const c of cams) {
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
        <button onclick="fetch('/shot/${c}')" title="cycle WIDE -> MED -> TIGHT">Shot ▸</button>
        <button onclick="fetch('/mode/${c}')" id="m${c}"
-               title="cycle framing: SOLO -> GROUP -> CROWD">GROUP ▸</button>
+               title="cycle framing: SOLO -> GROUP -> CROWD -> COWBOY">GROUP ▸</button>
+       <button onclick="if(confirm('Frame this camera exactly how you want it, then OK: its framing becomes the rule for every subject.')) fetch('/learnframing/${c}').then(r=>r.text()).then(alert)"
+               title="copy this shot's framing and use it for other subjects">Learn Framing</button>
        <button onclick="fetch('/auto/${c}')">Auto</button>
        <button onclick="fetch('/take/${c}')">TAKE</button>
        <button onclick="if(confirm('Set CAM ${c} home to its current shot?'))
@@ -989,6 +1083,9 @@ class Handler(BaseHTTPRequestHandler):
             if not h:
                 return self._not_found()
             return self._ok(f"{arg}:{set_mode(h, name)}")
+
+        if cmd == "learnframing":
+            return self._ok(learn_framing(ID_TO_HOST.get(arg) if arg else None))
 
         if cmd in ("shot", "setshot"):
             h = ID_TO_HOST.get(arg or "")
