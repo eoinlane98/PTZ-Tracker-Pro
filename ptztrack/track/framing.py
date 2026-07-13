@@ -30,7 +30,7 @@ Everything here is pure: give it a box with keypoints and it returns numbers.
 
 from __future__ import annotations
 
-from ..detect.pose import L_SHOULDER, R_SHOULDER
+from ..detect.pose import L_ANKLE, L_SHOULDER, R_ANKLE, R_SHOULDER
 from ..models import Box
 
 # Depth below the top of the head, as a fraction of full standing height.
@@ -76,3 +76,21 @@ def shoulder_target(headroom: float, cut: float = CUT_NAVEL,
     """
     visible = max(0.05, 1.0 - headroom - bottom_margin)
     return visible * (SHOULDER_DEPTH / cut)
+
+
+def feet_visible(box: Box) -> bool:
+    """Is the WHOLE person in frame — i.e. can we see where they end?
+
+    This is the question that decides which kind of framing rule a reference shot can
+    teach. If the feet are in frame, the shot is defined by the gap BELOW them (footroom)
+    and the box bottom means something. If the body is cropped, there is no footroom to
+    measure and the shot is defined by WHERE ON THE BODY the frame cuts.
+
+    Ask the ankles, not the box: a box bottom sitting near the frame edge is ambiguous —
+    it looks identical whether the subject is standing at the bottom of the shot with
+    their feet just in, or cropped mid-shin. The keypoints know the difference.
+    """
+    kp = box.keypoints
+    if not kp or len(kp) <= R_ANKLE:
+        return False
+    return any(kp[i][2] >= MIN_KP_CONF for i in (L_ANKLE, R_ANKLE))

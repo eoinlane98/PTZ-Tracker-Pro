@@ -61,6 +61,7 @@ class StepResult:
 class TrackingLoop:
     def __init__(self, source, detector, controller: TrackController, camera, *,
                  aim_x: float = 0.5, aim_y: float = 0.45, headroom: float = 0.0,
+                 footroom: float = 0.0, slack_above: float = 0.35,
                  target_mode: str = "most_central", group_max_gap: float = 0.5,
                  group_min_rel_size: float = 0.5,
                  lost_grace_s: float = 0.6,
@@ -89,6 +90,8 @@ class TrackingLoop:
         self.group_max_gap = group_max_gap
         self.group_min_rel_size = group_min_rel_size
         self.headroom = headroom
+        self.footroom = footroom
+        self.slack_above = slack_above   # share of unfillable height given to sky
         self.lost_grace_s = lost_grace_s
         self.lead_gain = lead_gain
         self.roi = roi
@@ -306,6 +309,18 @@ class TrackingLoop:
             # downstage, or auto-zoom resizing them); deriving it from the box height
             # holds the gap above their head constant.
             base_y = (self.headroom + (h / fh) / 2.0) if self.headroom > 0.0 else self.aim_y
+            # Vertical slack: what to do when the subject CANNOT fill the frame.
+            # A wide ensemble is limited by the width of the frame, not its height, so the
+            # zoom stops with the subject still short of the height we asked for. Pinning
+            # their heads at the headroom then dumps every bit of that leftover height on
+            # the floor below them — a line of people riding the top of frame over a sea of
+            # carpet. Only when there IS slack, share it: most below (a shot wants more
+            # floor than sky), some above. A subject who fills the frame has no slack, so
+            # this does nothing to them and the headroom they were framed with is exact.
+            if self.headroom > 0.0 and self.footroom > 0.0:
+                slack = 1.0 - self.headroom - self.footroom - (h / fh)
+                if slack > 0.0:
+                    base_y += slack * self.slack_above
             aim_x = _clamp(self.aim_x - self.lead_gain * vx, 0.15, 0.85)
             aim_y = _clamp(base_y - self.lead_gain * vy, 0.15, 0.85)
             err = FrameError.from_box(est, fw, fh, aim_x, aim_y)

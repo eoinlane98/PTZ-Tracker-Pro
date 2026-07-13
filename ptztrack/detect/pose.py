@@ -19,6 +19,7 @@ from ..models import Box
 NOSE = 0
 L_SHOULDER, R_SHOULDER = 5, 6
 L_HIP, R_HIP = 11, 12
+L_ANKLE, R_ANKLE = 15, 16
 
 
 class PoseDetector:

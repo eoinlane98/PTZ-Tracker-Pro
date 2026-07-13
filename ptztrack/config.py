@@ -63,6 +63,12 @@ class TrackConfig:
     # distance is used as the scale instead. See track/framing.py.
     cowboy: bool = False
     cowboy_cut: float = 0.42
+    # Footroom: the gap BELOW the subject's feet, as a fraction of frame height. Like
+    # headroom, it is a stated rule — and the subject's size in frame is then DERIVED from
+    # the two (size = 1 - headroom - footroom) rather than being an arbitrary constant.
+    # Setting size directly is how you end up with a perfectly-headroomed subject stranded
+    # in the top two-thirds with a third of the frame as empty floor.
+    footroom: float = 0.0
     target_mode: str = "most_central"  # "largest" | "most_central" | "locked" | "group"
     # "group": frame everyone on stage as a pair/ensemble (union box) rather than
     # centering one person and pushing the others out of frame. Subjects separated from

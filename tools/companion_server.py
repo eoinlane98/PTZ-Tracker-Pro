@@ -111,13 +111,29 @@ DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
 #     usefully rejects background crew would now cut off half the group.
 # So CROWD relaxes both, and holds the group tighter in frame (higher target_size) so a
 # wide ensemble doesn't get zoomed into a small clump in the middle of a lot of nothing.
+#
+# FOOTROOM, and why "size" is no longer a number I get to invent.
+# Vertical framing has two ends and I was only ever specifying one. Pinning the head at
+# headroom=0.10 and then setting size=0.55 SILENTLY DECIDES the footroom: the feet land at
+# 0.65 and the bottom THIRD of the frame is empty floor. That is not a subtle bug — it is
+# the whole "why are the bodies riding the upper third" complaint, and it was baked into a
+# constant I picked out of the air. So state BOTH ends and derive the size from them:
+#
+#     size = 1 - headroom - footroom
+#
+# size is still compared against max(h/H, w/W), which is what makes this behave for groups
+# too: a tall lone subject is height-limited and fills the frame vertically, while a wide
+# ensemble is width-limited, so the same rule fits them across the frame instead of
+# over-zooming into their middle. The binding constraint picks itself.
 PROFILES = {
     "SOLO":  {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
-              "size": 0.55, "headroom": 0.10},
+              "headroom": 0.10, "footroom": 0.05},
     "GROUP": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
-              "size": 0.60, "headroom": 0.10},
+              "headroom": 0.10, "footroom": 0.05},
+    # CROWD keeps a little more floor: a wide ensemble is width-limited anyway, and driving
+    # its size to 0.85 would shave the side margins down to nothing.
     "CROWD": {"gap": 1.0, "min_rel": 0.30, "roi": [0.0, 0.04, 1.0, 1.0],
-              "size": 0.75, "headroom": 0.10},
+              "headroom": 0.10, "footroom": 0.08},
     # Cowboy: top of head down to the belly button, a little headroom. CROPS the body, so
     # it needs the pose detector — a box cannot measure a person whose legs are out of
     # frame. Single subject by definition. size is derived from the cut, not set here.
@@ -126,6 +142,13 @@ PROFILES = {
                "solo": True, "size_deadzone": 0.03},
 }
 PROFILE_ORDER = ["SOLO", "GROUP", "CROWD", "COWBOY"]
+
+
+def profile_size(p: dict) -> float:
+    """How much of the frame the subject should fill, DERIVED from the two ends of the
+    vertical framing. Never hand-set: an invented size is a footroom you didn't notice you
+    were choosing."""
+    return 1.0 - p["headroom"] - p["footroom"]
 DEFAULT_PROFILE = "GROUP"
 
 ID_TO_HOST: dict = {}
@@ -291,18 +314,22 @@ def set_mode(h: str, name: str | None = None) -> str:
         lp.detector = lp._pose_detector
         lp.cowboy = True
         lp.cowboy_cut = p["cut"]
+        lp.footroom = 0.0        # a cropped shot has no floor to balance against
         lp.controller.cfg.target_size = framing.shoulder_target(p["headroom"], p["cut"])
     else:
         if getattr(lp, "_box_detector", None) is not None:
             lp.detector = lp._box_detector
         lp.cowboy = False
-        lp.controller.cfg.target_size = p["size"]
+        lp.controller.cfg.target_size = profile_size(p)
+        lp.footroom = p["footroom"]
     lp.release_lock()                                 # a profile change drops any lock
     locked_on[h] = False
     cam_mode[h] = name
     _quiet_get(f"{COMPANION_URL}/set/custom-variable/cam{cid(h)}_mode?value={name}")
     fill = (f"shoulders@{lp.controller.cfg.target_size:.3f} (cut={p['cut']})"
-            if p.get("cut") else f"fill={p['size']}")
+            if p.get("cut")
+            else f"fill={profile_size(p):.2f} (head@{p['headroom']:.2f} feet@"
+                 f"{1 - p['footroom']:.2f})")
     print(f"cam {cid(h)} -> profile {name} "
           f"(gap={p['gap']} min_rel={p['min_rel']} roi_top={p['roi'][1]} {fill})", flush=True)
     return name
@@ -365,14 +392,25 @@ MODEL = ensure_model("yolov8n.pt", "yolov8n.onnx", 384)
 POSE_MODEL = ensure_model("yolov8n-pose.pt", "yolov8n-pose.onnx", 384)
 
 learned = _load_json(LEARNED_FILE)
-if learned.get("cut"):
-    # A framing rule the operator taught us beats a textbook proportion. Measured on this
-    # rig, their "perfect cowboy" cuts at the HIPS (~0.53), not the belly button (0.42) the
-    # defaults assume — so their taste is looser than the book, and the book loses.
-    PROFILES["COWBOY"]["headroom"] = learned["headroom"]
-    PROFILES["COWBOY"]["cut"] = learned["cut"]
-    print(f"learned framing in use: headroom={learned['headroom']:.3f} "
-          f"cut={learned['cut']:.3f}", flush=True)
+if learned.get("cut"):                    # migrate the original flat cowboy-only file
+    learned = {"cowboy": {"headroom": learned["headroom"], "cut": learned["cut"]}}
+
+# A framing rule the operator taught us beats a textbook proportion. Measured on this rig,
+# their "perfect cowboy" cuts at the HIPS (~0.51), not the belly button (0.42) the defaults
+# assume — their taste is looser than the book, and the book loses.
+if learned.get("cowboy"):
+    PROFILES["COWBOY"].update(learned["cowboy"])
+    print(f"learned cowboy framing: headroom={learned['cowboy']['headroom']:.3f} "
+          f"cut={learned['cowboy']['cut']:.3f}", flush=True)
+if learned.get("full"):
+    _lf = learned["full"]
+    _extra = PROFILES["CROWD"]["footroom"] - PROFILES["GROUP"]["footroom"]
+    for _n in ("SOLO", "GROUP", "CROWD"):
+        PROFILES[_n]["headroom"] = _lf["headroom"]
+        PROFILES[_n]["footroom"] = _lf["footroom"] + (_extra if _n == "CROWD" else 0.0)
+    print(f"learned full-body framing: head@{_lf['headroom']:.3f} "
+          f"feet@{1 - _lf['footroom']:.3f} (fills "
+          f"{1 - _lf['headroom'] - _lf['footroom']:.2f})", flush=True)
 
 saved_homes = load_homes()
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
@@ -629,9 +667,13 @@ _measure_pose = None    # built lazily; only used to read a reference shot
 def _measure_framing(h: str):
     """Measure the shot this camera is currently holding, in body proportions.
 
-    Returns the headroom above the head and WHERE ON THE BODY the bottom edge cuts — both
-    as fractions — by using the shoulder ruler to infer the subject's full height even
-    though most of them is out of frame.
+    Returns EITHER a cropped-shot rule or a full-body rule, depending on what the shot
+    actually is — because they are measured from different ends of the subject:
+
+      * feet in frame  -> the shot is bounded below by the FLOOR: headroom + footroom.
+      * body cropped   -> there is no footroom; the shot is bounded by WHERE ON THE BODY
+                          the frame cuts, inferred from the shoulder ruler (the subject's
+                          full height, even though most of them is out of frame).
     """
     global _measure_pose
     lp = loops.get(h)
@@ -651,8 +693,15 @@ def _measure_framing(h: str):
     span = framing.shoulder_span(b, fh)
     if not span:
         return None
-    body = (span * fh) / framing.SHOULDER_DEPTH      # full standing height, in pixels
-    return {"headroom": max(0.0, b.y / fh), "cut": (fh - b.y) / body}
+    m = {"headroom": max(0.0, b.y / fh)}
+    if framing.feet_visible(b):
+        m["full"] = True
+        m["footroom"] = max(0.0, (fh - (b.y + b.h)) / fh)
+    else:
+        body = (span * fh) / framing.SHOULDER_DEPTH   # full standing height, in pixels
+        m["full"] = False
+        m["cut"] = (fh - b.y) / body
+    return m
 
 
 def save_learned() -> None:
@@ -666,36 +715,63 @@ def save_learned() -> None:
 def learn_framing(h: str | None = None) -> str:
     """Copy the framing of a shot the operator has already dialled in, and adopt it.
 
-    Point a camera at someone and frame it exactly as you want it, then press this: the
-    shot is measured in BODY PROPORTIONS (headroom, and where the bottom edge cuts the
-    body), so the same look transfers to any other subject at any distance — a tall person
-    and a short one both get cut at the same point on THEIR body, not at the same pixel.
+    Frame a camera exactly as you want it, then press this. The shot is measured in BODY
+    PROPORTIONS, so the same look transfers to any other subject at any distance — a tall
+    person and a short one get framed the same way on THEIR body, not at the same pixel.
+
+    One button, two rules, and the SHOT decides which: if the feet are in frame it teaches
+    the full-body profiles (headroom + footroom); if the body is cropped it teaches COWBOY
+    (headroom + cut). You don't tell it which kind of shot you framed — it can see.
     """
     hosts = [h] if h else list(loops)
-    samples = []
+    full, cropped = [], []
     for x in hosts:
         m = _measure_framing(x)
-        # Reject anything that is not actually a body-cropping shot: a wide shot with the
-        # whole person in it measures a "cut" past their feet and would teach nonsense.
-        if m and 0.25 <= m["cut"] <= 0.80 and m["headroom"] < 0.35:
-            samples.append(m)
-    if not samples:
-        return "no usable reference shot (need a framed-up subject, body cropped)"
+        if not m or m["headroom"] >= 0.35:
+            continue                       # subject stranded at the bottom: teaches nothing
+        if m["full"]:
+            # A subject sitting on the very bottom edge has no footroom to teach, and one
+            # floating with half the frame beneath them is not a shot anyone framed.
+            if 0.0 <= m["footroom"] <= 0.30:
+                full.append(m)
+        elif 0.25 <= m["cut"] <= 0.80:
+            cropped.append(m)
+    if not full and not cropped:
+        return "no usable reference shot (need a camera holding a framed-up subject)"
 
-    learned["headroom"] = round(sum(s["headroom"] for s in samples) / len(samples), 3)
-    learned["cut"] = round(sum(s["cut"] for s in samples) / len(samples), 3)
+    out = []
+    if full:
+        hr = round(sum(s["headroom"] for s in full) / len(full), 3)
+        fr = round(sum(s["footroom"] for s in full) / len(full), 3)
+        learned["full"] = {"headroom": hr, "footroom": fr}
+        extra = PROFILES["CROWD"]["footroom"] - PROFILES["GROUP"]["footroom"]
+        for name in ("SOLO", "GROUP", "CROWD"):
+            PROFILES[name]["headroom"] = hr
+            # CROWD keeps its extra floor: it is width-limited, and holding a wide ensemble
+            # to a lone presenter's footroom would shave its side margins to nothing.
+            PROFILES[name]["footroom"] = fr + (extra if name == "CROWD" else 0.0)
+        for x in loops:
+            if cam_mode.get(x) in ("SOLO", "GROUP", "CROWD"):
+                set_mode(x, cam_mode[x])
+        out.append(f"full-body: head@{hr:.3f} feet@{1 - fr:.3f} "
+                   f"(fills {1 - hr - fr:.2f}) from {len(full)} shot(s)")
+    if cropped:
+        hr = round(sum(s["headroom"] for s in cropped) / len(cropped), 3)
+        cut = round(sum(s["cut"] for s in cropped) / len(cropped), 3)
+        learned["cowboy"] = {"headroom": hr, "cut": cut}
+        PROFILES["COWBOY"]["headroom"] = hr
+        PROFILES["COWBOY"]["cut"] = cut
+        for x in loops:
+            if cam_mode.get(x) == "COWBOY":
+                set_mode(x, "COWBOY")
+        out.append(f"cowboy: head@{hr:.3f} cut@{cut:.3f} ({_cut_name(cut)}) "
+                   f"from {len(cropped)} shot(s)")
     save_learned()
-    PROFILES["COWBOY"]["headroom"] = learned["headroom"]
-    PROFILES["COWBOY"]["cut"] = learned["cut"]
-    for x in loops:                       # re-apply to anything already framing this way
-        if cam_mode.get(x) == "COWBOY":
-            set_mode(x, "COWBOY")
+    msg = " | ".join(out)
     _quiet_get(f"{COMPANION_URL}/set/custom-variable/framing"
-               f"?value=hr{learned['headroom']:.2f}/cut{learned['cut']:.2f}")
-    print(f"LEARNED framing from {len(samples)} shot(s): headroom={learned['headroom']:.3f} "
-          f"cut={learned['cut']:.3f} ({_cut_name(learned['cut'])})", flush=True)
-    return (f"learned headroom={learned['headroom']:.3f} cut={learned['cut']:.3f} "
-            f"({_cut_name(learned['cut'])}) from {len(samples)} shot(s)")
+               f"?value={urllib.parse.quote(msg[:60])}")
+    print(f"LEARNED framing -> {msg}", flush=True)
+    return "learned " + msg
 
 
 def _cut_name(cut: float) -> str:
@@ -868,8 +944,9 @@ def follow_cam(h: str, x: float, y: float) -> str:
         # error — exactly how heads end up cropped.
         if not lp.cowboy:          # COWBOY already frames a single subject correctly
             solo = PROFILES["SOLO"]
-            lp.controller.cfg.target_size = solo["size"]
+            lp.controller.cfg.target_size = profile_size(solo)
             lp.headroom = solo["headroom"]
+            lp.footroom = solo["footroom"]
         if cam_state[h] == "idle":
             _reset_loop(h)
             lp._locked = pick
@@ -888,8 +965,9 @@ def auto_cam(h: str) -> str:
     lp.target_mode = "group"
     lp.release_lock()
     prof = PROFILES[cam_mode.get(h, DEFAULT_PROFILE)]
-    lp.controller.cfg.target_size = prof["size"]
+    lp.controller.cfg.target_size = profile_size(prof)
     lp.headroom = prof["headroom"]
+    lp.footroom = prof["footroom"]
     if locked_on.get(h):
         print(f"cam {cid(h)} -> AUTO (lock released)", flush=True)
     locked_on[h] = False
