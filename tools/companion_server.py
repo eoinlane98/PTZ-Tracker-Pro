@@ -137,17 +137,26 @@ PROFILES = {
     # Cowboy: top of head down to the belly button, a little headroom. CROPS the body, so
     # it needs the pose detector — a box cannot measure a person whose legs are out of
     # frame. Single subject by definition. size is derived from the cut, not set here.
+    # Cowboy CROPS the body, so there is no floor beneath the subject and no footroom to
+    # state — its size comes from the cut instead. footroom is still present and 0.0 rather
+    # than absent: a missing key is not "no footroom", it is a KeyError waiting for whoever
+    # reads this dict without knowing which profile they hold.
     "COWBOY": {"gap": 0.5, "min_rel": 0.50, "roi": [0.0, 0.08, 1.0, 1.0],
-               "size": None, "headroom": 0.08, "cut": framing.CUT_NAVEL,
+               "headroom": 0.08, "footroom": 0.0, "cut": framing.CUT_NAVEL,
                "solo": True, "size_deadzone": 0.03},
 }
 PROFILE_ORDER = ["SOLO", "GROUP", "CROWD", "COWBOY"]
 
 
 def profile_size(p: dict) -> float:
-    """How much of the frame the subject should fill, DERIVED from the two ends of the
-    vertical framing. Never hand-set: an invented size is a footroom you didn't notice you
-    were choosing."""
+    """How much of the frame the subject should fill, for ANY profile.
+
+    Derived, never hand-set: an invented size is a footroom you didn't notice you were
+    choosing. A cropped shot has no floor, so it is measured on the shoulder ruler instead —
+    but the caller should not have to know which kind of profile it is holding.
+    """
+    if p.get("cut"):
+        return framing.shoulder_target(p["headroom"], p["cut"])
     return 1.0 - p["headroom"] - p["footroom"]
 DEFAULT_PROFILE = "GROUP"
 
@@ -297,24 +306,33 @@ def set_var(name: str, value: str) -> None:
 
 
 # ---------------------------------------------------------------- framing profile
-def set_mode(h: str, name: str | None = None) -> str:
-    """Set (or cycle) this camera's framing profile: SOLO / GROUP / CROWD."""
-    if h not in loops:
-        return "offline"
-    if name is None:                                  # cycle
-        cur = cam_mode.get(h, DEFAULT_PROFILE)
-        name = PROFILE_ORDER[(PROFILE_ORDER.index(cur) + 1) % len(PROFILE_ORDER)]
-    name = name.upper()
-    if name not in PROFILES:
-        return "unknown profile"
-    p = PROFILES[name]
-    lp = loops[h]
+def apply_framing(lp, p: dict) -> None:
+    """The vertical framing of profile p: both ends of the frame, and the size they imply.
+
+    Split out because click-to-follow needs exactly this and nothing else — it must keep the
+    operator's lock, so it cannot re-apply the whole profile. That is precisely the shape of
+    partial copy that rotted last time, so there is one copy of it and both callers use it.
+    """
+    lp.headroom = p["headroom"]
+    lp.footroom = p["footroom"]
+    lp.controller.cfg.target_size = profile_size(p)
+
+
+def apply_profile(h: str, lp, p: dict) -> None:
+    """Make this camera frame according to profile p.
+
+    The ONLY place a profile is turned into loop settings. It used to be inlined in
+    set_mode and hand-copied into auto_cam, and the copy rotted: auto_cam kept reading a
+    "footroom" key that cowboy does not have (a 500 on the SHOT button for any camera in
+    COWBOY) and hardcoded target_mode to "group", quietly dropping cowboy out of
+    single-subject framing. Two callers, one of them wrong, and no way to tell from either.
+    """
     lp.target_mode = "largest" if p.get("solo") else "group"
     lp.group_max_gap = p["gap"]
     lp.group_min_rel_size = p["min_rel"]
     roi = tuple(p["roi"])
     lp.roi = None if roi == (0.0, 0.0, 1.0, 1.0) else roi
-    lp.headroom = p["headroom"]
+    apply_framing(lp, p)
     lp.controller.cfg.size_deadzone = p.get("size_deadzone", 0.06)
 
     if p.get("cut"):
@@ -329,14 +347,25 @@ def set_mode(h: str, name: str | None = None) -> str:
         lp.detector = lp._pose_detector
         lp.cowboy = True
         lp.cowboy_cut = p["cut"]
-        lp.footroom = 0.0        # a cropped shot has no floor to balance against
-        lp.controller.cfg.target_size = framing.shoulder_target(p["headroom"], p["cut"])
     else:
         if getattr(lp, "_box_detector", None) is not None:
             lp.detector = lp._box_detector
         lp.cowboy = False
-        lp.controller.cfg.target_size = profile_size(p)
-        lp.footroom = p["footroom"]
+
+
+def set_mode(h: str, name: str | None = None) -> str:
+    """Set (or cycle) this camera's framing profile: SOLO / GROUP / CROWD."""
+    if h not in loops:
+        return "offline"
+    if name is None:                                  # cycle
+        cur = cam_mode.get(h, DEFAULT_PROFILE)
+        name = PROFILE_ORDER[(PROFILE_ORDER.index(cur) + 1) % len(PROFILE_ORDER)]
+    name = name.upper()
+    if name not in PROFILES:
+        return "unknown profile"
+    p = PROFILES[name]
+    lp = loops[h]
+    apply_profile(h, lp, p)
     lp.release_lock()                                 # a profile change drops any lock
     locked_on[h] = False
     cam_mode[h] = name
@@ -507,18 +536,48 @@ def _begin_return(h: str) -> None:
     resume_hits[h] = 0
     notify_companion(h, "waiting")
     tp, tt, tz = home[h]
+    if lp.override is not None:
+        lp.override.suspend()      # the homing move is OURS — do not read it as the operator
     try:
         if tz is not None:
             lp.camera.recall_zoom(tz)
         lp.camera.recall_position(tp, tt, LOST_RETURN_SPEED)
     except Exception:
         pass
+    threading.Thread(target=_unsuspend_on_arrival, args=(h, tp, tt), daemon=True).start()
     print(f"cam {cid(h)} -> subject lost {LOST_RETURN_S:.0f}s, drifting back to home shot",
           flush=True)
 
 
+def _unsuspend_on_arrival(h: str, tp: float, tt: float) -> None:
+    """Watch for the operator again the moment the homing move LANDS.
+
+    Not when the subject returns — a camera that homed and is now sitting at its shot
+    waiting could be waiting a long time, and the operator taking it in that window is
+    routine. Resuming on arrival means we are only blind while the head is actually in
+    motion under our own recall, which is the whole and only reason we stopped watching.
+    """
+    lp = loops.get(h)
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if not returning.get(h) or lp is None or lp.override is None:
+            return                              # subject came back: _resume_from_return has it
+        try:
+            p = lp.camera.query_position()
+        except Exception:
+            p = None
+        if p is not None and abs(p[0] - tp) <= 0.004 and abs(p[1] - tt) <= 0.004:
+            break
+        time.sleep(0.25)
+    if lp is not None and lp.override is not None and returning.get(h):
+        lp.override.resume()
+        print(f"cam {cid(h)} -> home; watching for the operator again", flush=True)
+
+
 def _resume_from_return(h: str) -> None:
     lp = loops[h]
+    if lp.override is not None:
+        lp.override.resume()       # re-baseline: _last_pos is stale by the whole homing move
     lp._suspend()
     lp._last_step = None
     lp._last_seen = None
@@ -956,10 +1015,7 @@ def follow_cam(h: str, x: float, y: float) -> str:
         # CROWD's target_size (0.75 of frame) is a punishingly tight shot with no room for
         # error — exactly how heads end up cropped.
         if not lp.cowboy:          # COWBOY already frames a single subject correctly
-            solo = PROFILES["SOLO"]
-            lp.controller.cfg.target_size = profile_size(solo)
-            lp.headroom = solo["headroom"]
-            lp.footroom = solo["footroom"]
+            apply_framing(lp, PROFILES["SOLO"])
         if cam_state[h] == "idle":
             _reset_loop(h)
             lp._locked = pick
@@ -971,16 +1027,12 @@ def follow_cam(h: str, x: float, y: float) -> str:
 
 
 def auto_cam(h: str) -> str:
-    """Release an operator lock: back to automatic group framing."""
+    """Release an operator lock: back to this camera's automatic framing."""
     if h not in loops:
         return "offline"
     lp = loops[h]
-    lp.target_mode = "group"
     lp.release_lock()
-    prof = PROFILES[cam_mode.get(h, DEFAULT_PROFILE)]
-    lp.controller.cfg.target_size = profile_size(prof)
-    lp.headroom = prof["headroom"]
-    lp.footroom = prof["footroom"]
+    apply_profile(h, lp, PROFILES[cam_mode.get(h, DEFAULT_PROFILE)])
     if locked_on.get(h):
         print(f"cam {cid(h)} -> AUTO (lock released)", flush=True)
     locked_on[h] = False

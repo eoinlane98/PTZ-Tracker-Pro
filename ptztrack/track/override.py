@@ -67,12 +67,36 @@ class OverrideMonitor:
         self._pos_threshold = pos_threshold
         self._last_poll: float | None = None
         self._last_pos: tuple[float, float] | None = None
+        self._suspended = False
+
+    def suspend(self) -> None:
+        """Stop watching: WE are about to move the head by absolute recall.
+
+        This monitor infers "someone else is driving" from motion that happens while our
+        DRIVE command is in the dead-band. An absolute recall (#APS, used for homing and
+        shot recall) moves the head without any drive command at all — which looks exactly
+        like an operator on the RP150, and the camera would flag itself as taken while
+        obediently executing its own homing move.
+        """
+        self._suspended = True
+
+    def resume(self) -> None:
+        """Watch again, re-baselining first.
+
+        _last_pos is stale by however far the recall travelled. Comparing against it would
+        produce one enormous delta and trip the override the instant we start watching —
+        the same false positive, just deferred. Drop the baseline and take a fresh one.
+        """
+        self._suspended = False
+        self._last_pos = None
 
     def active(self, now: float) -> bool:
         return self.override.active(now)
 
     def observe(self, now: float, last_cmd) -> bool:
         """Poll position if due; trigger override on uncommanded motion. Returns active."""
+        if self._suspended:
+            return self.override.active(now)
         if self._last_poll is None or (now - self._last_poll) >= self._poll_s:
             self._last_poll = now
             pos = self._read()
