@@ -174,16 +174,9 @@ def cid(host: str) -> str:
 
 
 def notify_companion(host: str, state: str) -> None:
-    url = (f"{COMPANION_URL}/set/custom-variable/cam{cid(host)}"
-           f"?value={urllib.parse.quote(state)}")
-
-    def go():
-        try:
-            urllib.request.urlopen(url, timeout=1.5).read()
-        except Exception:
-            pass
-
-    threading.Thread(target=go, daemon=True).start()
+    """Drive the button's state colour. Off-thread: a button press must never wait on it."""
+    threading.Thread(target=lambda: set_var(f"cam{cid(host)}", state),
+                     daemon=True).start()
 
 
 def set_state(host: str, state: str) -> None:
@@ -281,6 +274,28 @@ def _quiet_get(url: str) -> None:
         pass
 
 
+def set_var(name: str, value: str) -> None:
+    """Push a value into a Companion custom variable, so a button can show it.
+
+    Uses Companion's CURRENT api (POST /api/custom-variable/<name>/value). The old
+    GET /set/custom-variable/... is the "legacy HTTP API", and Companion 4 ships with that
+    switched OFF by default — it answers 403 and drops the write on the floor. Nothing
+    errors, nothing logs, the button just quietly stops updating. Every variable push this
+    server made was being discarded after the v4 upgrade, which is why the state colours
+    went dead without anyone touching them.
+
+    Note the variable must already EXIST in Companion — neither api creates one. They are
+    carried in by the import file that tools/make_companion_buttons.py generates.
+    """
+    url = (f"{COMPANION_URL}/api/custom-variable/{urllib.parse.quote(name)}"
+           f"/value?value={urllib.parse.quote(value)}")
+    try:
+        urllib.request.urlopen(
+            urllib.request.Request(url, method="POST", data=b""), timeout=1.5).read()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- framing profile
 def set_mode(h: str, name: str | None = None) -> str:
     """Set (or cycle) this camera's framing profile: SOLO / GROUP / CROWD."""
@@ -325,7 +340,7 @@ def set_mode(h: str, name: str | None = None) -> str:
     lp.release_lock()                                 # a profile change drops any lock
     locked_on[h] = False
     cam_mode[h] = name
-    _quiet_get(f"{COMPANION_URL}/set/custom-variable/cam{cid(h)}_mode?value={name}")
+    set_var(f"cam{cid(h)}_mode", name)
     fill = (f"shoulders@{lp.controller.cfg.target_size:.3f} (cut={p['cut']})"
             if p.get("cut")
             else f"fill={profile_size(p):.2f} (head@{p['headroom']:.2f} feet@"
@@ -768,8 +783,7 @@ def learn_framing(h: str | None = None) -> str:
                    f"from {len(cropped)} shot(s)")
     save_learned()
     msg = " | ".join(out)
-    _quiet_get(f"{COMPANION_URL}/set/custom-variable/framing"
-               f"?value={urllib.parse.quote(msg[:60])}")
+    set_var("framing", msg[:60])
     print(f"LEARNED framing -> {msg}", flush=True)
     return "learned " + msg
 
@@ -794,9 +808,8 @@ def push_shot_vars(h: str) -> None:
     name = SHOT_NAMES[i] if i is not None and shots[h][i] else "-"
     num = str(i + 1) if i is not None and shots[h][i] else "-"
     for var, val in ((f"cam{cid(h)}_shot", name), (f"cam{cid(h)}_shotnum", num)):
-        url = f"{COMPANION_URL}/set/custom-variable/{var}?value={urllib.parse.quote(val)}"
         threading.Thread(
-            target=lambda u=url: _quiet_get(u), daemon=True).start()
+            target=lambda v=var, x=val: set_var(v, x), daemon=True).start()
 
 
 def setshot_cam(h: str, n: int) -> str:
