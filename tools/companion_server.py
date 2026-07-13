@@ -209,6 +209,8 @@ def make_cfg(host: str):
     c.video.width, c.video.height = 640, 360
     c.detect.backend, c.detect.model = "yolo", MODEL   # ONNX: ~2.5x faster than .pt here
     c.detect.scale_width, c.detect.imgsz = 0, 384
+    c.detect.imgsz_acquire = 640   # find a small/dark subject from a wide shot
+    c.detect.boost = True          # stage lighting is dark; lifts a dark subject's score
     c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
     c.track.group_max_gap = 0.5
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
@@ -348,7 +350,10 @@ def ensure_model(src: str, path: str, imgsz: int) -> str:
     print(f"{path} missing — exporting from {src} (one-off, ~20s)…", flush=True)
     try:
         from ultralytics import YOLO
-        YOLO(src).export(format="onnx", imgsz=imgsz, verbose=False)
+        # dynamic=True is REQUIRED: an ONNX model exported at a fixed size will reject any
+        # other input size at runtime, and we deliberately switch resolution (small while
+        # tracking, large while searching for a small/dark subject).
+        YOLO(src).export(format="onnx", imgsz=imgsz, dynamic=True, verbose=False)
         return path
     except Exception as e:
         print(f"  export failed ({e}); falling back to {src}", flush=True)

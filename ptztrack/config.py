@@ -37,8 +37,15 @@ class DetectConfig:
     classes: list[int] = field(default_factory=lambda: [0])  # COCO 0 = person
     scale_width: int = 0           # detect on a frame downscaled to this width (0=off)
     pose_model: str = "yolov8n-pose.pt"   # keypoint model (backend="pose")
-    imgsz: int = 0                 # YOLO inference input size (0=default 640; smaller=faster,
-                                   # lower accuracy — lets more detectors share a CPU)
+    imgsz: int = 0                 # inference size WHILE TRACKING (small = fast)
+    # Inference size while SEARCHING (no subject). A subject who is small in frame — a
+    # presenter seen from a wide shot — is simply not recognisable at a low imgsz, and the
+    # tracker can never zoom in to help itself because it must detect them FIRST. Searching
+    # costs nothing to do slowly (there is nobody to follow yet), so spend the pixels there.
+    imgsz_acquire: int = 640
+    # Lift the luma (CLAHE) before detection. A dark subject on a dark stage scores poorly;
+    # measured on this rig it took a real presenter from 0.62 to 0.72.
+    boost: bool = False
 
 
 @dataclass

@@ -102,6 +102,8 @@ def _make_loop(cfg: Config) -> TrackingLoop:
         source, detector, controller, camera,
         aim_x=cfg.track.aim_x, aim_y=cfg.track.aim_y, headroom=cfg.track.headroom,
         cowboy=cfg.track.cowboy, cowboy_cut=cfg.track.cowboy_cut,
+        imgsz_track=cfg.detect.imgsz, imgsz_acquire=cfg.detect.imgsz_acquire,
+        boost=cfg.detect.boost,
         target_mode=cfg.track.target_mode, group_max_gap=cfg.track.group_max_gap,
         group_min_rel_size=cfg.track.group_min_rel_size,
         lost_grace_s=cfg.track.lost_grace_s,

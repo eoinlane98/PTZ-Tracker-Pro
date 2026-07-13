@@ -28,10 +28,10 @@ class PoseDetector:
 
         self._model = YOLO(model, task="pose")   # task= is required for exported formats
         self._min_score = min_score
-        self._imgsz = imgsz
+        self.imgsz = imgsz
 
     def detect(self, frame) -> list[Box]:
-        kw = {"imgsz": self._imgsz} if self._imgsz else {}
+        kw = {"imgsz": self.imgsz} if self.imgsz else {}
         results = self._model.predict(frame, conf=self._min_score, verbose=False, **kw)
         boxes: list[Box] = []
         for r in results:

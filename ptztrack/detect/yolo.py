@@ -21,10 +21,10 @@ class YoloDetector:
         self._model = YOLO(model, task="detect")
         self._min_score = min_score
         self._classes = classes if classes is not None else [0]  # COCO person
-        self._imgsz = imgsz  # 0 = ultralytics default (640); smaller = faster/less accurate
+        self.imgsz = imgsz  # 0 = ultralytics default (640); smaller = faster/less accurate
 
     def detect(self, frame) -> list[Box]:
-        kw = {"imgsz": self._imgsz} if self._imgsz else {}
+        kw = {"imgsz": self.imgsz} if self.imgsz else {}
         results = self._model.predict(
             frame, conf=self._min_score, classes=self._classes, verbose=False, **kw
         )
