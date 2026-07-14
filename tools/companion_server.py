@@ -733,8 +733,24 @@ def learn_framing(h: str | None = None) -> str:
     (headroom + cut). You don't tell it which kind of shot you framed — it can see.
     """
     hosts = [h] if h else list(loops)
-    full, cropped = [], []
+    full, cropped, refused = [], [], []
     for x in hosts:
+        # ONLY learn from a shot a HUMAN framed. This is the whole ballgame.
+        #
+        # A camera that is TRACKING is showing its own output, and its own output is not
+        # its target: the zoom dead-zone means it settles a little looser than it aimed
+        # for (measured live: cut 0.546 against a target of 0.512). Learn from that and the
+        # residual BECOMES the target. Press it again and it ratchets again. That is a
+        # positive feedback loop, and it ran: footroom went 0.05 -> 0.129 -> 0.197 and the
+        # cowboy cut went navel -> hips -> mid-thigh, looser every single press, until the
+        # shots had the very footroom the operator had complained about in the first place.
+        #
+        # So: the camera must be in the operator's hands (TAKE -> manual) or parked on a
+        # shot he set (idle). If the tracker is driving, it has nothing to teach us.
+        st = cam_state.get(x)
+        if st not in ("manual", "idle"):
+            refused.append(f"{cid(x)}:{st or 'offline'}")
+            continue
         m = _measure_framing(x)
         if not m or m["headroom"] >= 0.35:
             continue                       # subject stranded at the bottom: teaches nothing
@@ -746,6 +762,10 @@ def learn_framing(h: str | None = None) -> str:
         elif 0.25 <= m["cut"] <= 0.80:
             cropped.append(m)
     if not full and not cropped:
+        if refused:
+            return ("nothing to learn from — a tracking camera only shows its own framing. "
+                    f"TAKE a camera, frame the shot you want, then press LEARN. "
+                    f"(skipped: {' '.join(refused)})")
         return "no usable reference shot (need a camera holding a framed-up subject)"
 
     out = []
