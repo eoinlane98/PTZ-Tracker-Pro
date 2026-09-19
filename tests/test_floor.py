@@ -228,3 +228,30 @@ def test_negative_k_holds_as_the_camera_moves():
     floorer = box_with_feet_at(line + 60)
     assert on_floor(wall, H, cam_tilt, 0.0, cal) is False
     assert on_floor(floorer, H, cam_tilt, 0.0, cal) is True
+
+
+# --- partial detections: the live false-rejection --------------------------
+# Measured on stage: a presenter in plain sight was REJECTED because dark trousers on a
+# dark floor left his box ending ~20px above the floor line, while click-to-follow (which
+# bypasses this guard) locked him instantly. The box bottom is only the feet when the
+# detector can SEE the feet, so the slack has to scale with the subject's own height.
+
+def test_partially_detected_person_is_kept():
+    # 200px-tall box whose bottom sits 20px ABOVE the floor line: legs not segmented.
+    b = box_with_feet_at(220, h=200)
+    assert on_floor(b, H, 0.0, 0.0, CAL) is True
+
+
+def test_wall_face_still_rejected_despite_the_slack():
+    # 150px face sitting 90px above the floor line — most of its own height up.
+    b = box_with_feet_at(150, h=150)
+    assert on_floor(b, H, 0.0, 0.0, CAL) is False
+
+
+def test_slack_scales_with_subject_height_not_a_fixed_margin():
+    # Same gap above the line, different subject sizes: the big one is plausibly a
+    # part-detected person, the small one is not.
+    big = box_with_feet_at(200, h=240)
+    small = box_with_feet_at(200, h=40)
+    assert on_floor(big, H, 0.0, 0.0, CAL) is True
+    assert on_floor(small, H, 0.0, 0.0, CAL) is False

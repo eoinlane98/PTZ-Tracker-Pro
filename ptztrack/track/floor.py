@@ -50,6 +50,20 @@ class FloorCal:
     curve: tuple[tuple[float, float], ...] = ()
     floor_tilt: float | None = None
     margin: float = 0.02
+    # Slack as a fraction of the SUBJECT'S OWN HEIGHT, and the reason this exists:
+    # the box bottom is only the subject's feet when the detector can actually see their
+    # feet. On a dark stage, dark trousers against dark floor get under-segmented and the
+    # box stops mid-body — well above the real feet. Measured live: a presenter standing
+    # in plain sight was rejected because his box ended ~20px above the floor line, while
+    # click-to-follow (which bypasses this guard) locked him instantly.
+    # A fixed tilt margin cannot fix that: it has to scale with how big the subject is.
+    # A partially detected person's box bottom sits a modest fraction of their height
+    # above their feet; a face on the wall sits most of its own height above the floor.
+    # 0.20 comes from the live case: the rejected presenter's box ended about 9% of his
+    # height above the line, so this clears him roughly two-fold while still rejecting a
+    # wall face sitting a quarter of its own height up. Tuned against a measurement, not
+    # picked — raising it much further starts re-admitting the wall.
+    slack_frac: float = 0.20
 
     @property
     def usable(self) -> bool:
@@ -130,7 +144,8 @@ def on_floor(box: Box, frame_h: int, cam_tilt: float, zoom: float,
     # always grows downward, so "feet at or below the floor line" holds either way, and
     # the margin converts to pixels through |k| so it stays a constant real-world slack.
     line_y = y_at_tilt(cal.floor_tilt, frame_h, cam_tilt, k)
-    return (box.y + box.h) >= line_y - cal.margin * abs(k)
+    slack = max(cal.margin * abs(k), cal.slack_frac * box.h)
+    return (box.y + box.h) >= line_y - slack
 
 
 def filter_on_floor(boxes: list[Box], frame_h: int, cam_tilt: float | None,
@@ -163,7 +178,8 @@ def to_dict(cal: FloorCal) -> dict:
     """JSON-friendly form for ``camera_floor.json``."""
     return {"curve": [[z, k] for z, k in cal.curve],
             "floor_tilt": cal.floor_tilt,
-            "margin": cal.margin}
+            "margin": cal.margin,
+            "slack_frac": cal.slack_frac}
 
 
 def from_dict(d: dict | None) -> FloorCal:
@@ -180,7 +196,8 @@ def from_dict(d: dict | None) -> FloorCal:
         ft = d.get("floor_tilt")
         return FloorCal(curve=curve,
                         floor_tilt=None if ft is None else float(ft),
-                        margin=float(d.get("margin", 0.02)))
+                        margin=float(d.get("margin", 0.02)),
+                        slack_frac=float(d.get("slack_frac", 0.20)))
     except (TypeError, ValueError):
         return FloorCal()
 
