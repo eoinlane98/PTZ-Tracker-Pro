@@ -16,6 +16,7 @@ The output is your CURRENT config plus the additions, so a full import loses not
 """
 from __future__ import annotations
 
+import copy
 import gzip
 import io
 import json
@@ -26,12 +27,28 @@ COMPANION = "http://localhost:8000"
 SERVER = "http://localhost:8765"
 OUT = "ptz_buttons.companionconfig"
 
-# Cameras, in the order they sit on the deck. The labels are the operator's, not the IPs:
-# he calls .10 "Cam 6". Getting this wrong puts the right button on the wrong camera.
-CAMS = [("Cam 1", "15"), ("Cam 2", "14"), ("Cam 3", "22"), ("Cam 4", "12"), ("Cam 6", "10")]
+# Cameras, in the order they sit on the deck. The labels are the operator's, not the IPs —
+# the numbering follows the physical layout in the room. Getting this wrong puts the right
+# button on the wrong camera, so it must stay in step with HOSTS in companion_server.py.
+CAMS = [("Cam 1", "14"), ("Cam 2", "22"), ("Cam 3", "12"), ("Cam 4", "13"),
+        ("Cam 5", "11"), ("Cam 6", "15"), ("Cam 7", "16"), ("Cam 8", "10")]
 
 PTZ_PAGE = "12"
 SHOT_PAGE = "13"
+# Seven cameras need all of columns 1-7 on the tracking page, which leaves nowhere for the
+# ALL/global buttons that used to sit in columns 6-7. They get their own page rather than
+# being dropped — losing STOP ALL before a show is not an acceptable trade.
+GLOBAL_PAGE = "14"
+
+# Button colour per reported camera state, so the deck reads at a glance under show lighting.
+STATE_COLORS = {
+    "tracking": 0x00A651,   # green  - following someone
+    "locked":   0x6C3483,   # purple - following a specific person the operator picked
+    "waiting":  0x145A32,   # dark green - armed, searching for a subject
+    "homing":   0xB9770E,   # amber  - returning to its home shot
+    "manual":   0x1F3A93,   # blue   - handed to the RP150
+    "offline":  0xCC2200,   # red    - not reachable
+}
 
 WHITE, BLACK = 16777215, 0
 MODE_COLORS = {                      # so a glance at the deck tells you how each cam frames
@@ -102,6 +119,10 @@ def main() -> int:
     if cfg.get("type") != "full":
         print(f"unexpected export type: {cfg.get('type')}")
         return 1
+    # Keep the untouched original so we can prove, before he imports it, that we changed
+    # ONLY our own pages. A full import replaces the whole config, so a page quietly lost
+    # here is a page lost on the show floor.
+    original = copy.deepcopy(cfg)
 
     # The Generic HTTP connection the existing buttons already drive the server through.
     http_id = None
@@ -126,10 +147,13 @@ def main() -> int:
     order = max((v.get("sortOrder", 0) for v in cv.values()), default=0)
     added = []
     for label, i in CAMS:
-        for suffix, desc in (("mode", f"{label} framing profile"),
-                             ("shot", f"{label} current stored shot"),
-                             ("shotnum", f"{label} current shot number")):
-            name = f"cam{i}_{suffix}"
+        # The BARE cam<octet> holds the tracking state and is what colours the TRACK
+        # button. It is easy to forget because the older cameras already had one — but a
+        # newly added camera does not, and its button then never changes colour.
+        for name, desc in ((f"cam{i}", f"{label} tracking state"),
+                           (f"cam{i}_mode", f"{label} framing profile"),
+                           (f"cam{i}_shot", f"{label} current stored shot"),
+                           (f"cam{i}_shotnum", f"{label} current shot number")):
             if name not in cv:
                 order += 1
                 cv[name] = {"description": desc, "defaultValue": "",
@@ -142,25 +166,53 @@ def main() -> int:
         added.append("framing")
     print(f"custom variables added: {len(added)}")
 
-    # ---- page 12: the per-camera MODE row, plus the global column -------------------
-    p12 = cfg["pages"][PTZ_PAGE]
-    p12["name"] = p12.get("name") or "PTZ Tracking"
-    grid = p12["controls"]
-    r3 = grid.setdefault("3", {})
+    # ---- safety: never clobber a page that holds someone else's show ----------------
+    # This is a live 200+ button config. Pages 12 and 13 are ours by prior agreement, but
+    # GLOBAL_PAGE is new — if it already holds buttons, stop rather than silently
+    # overwrite an event page.
+    existing = cfg["pages"].get(GLOBAL_PAGE)
+    if existing and sum(len(r) for r in (existing.get("controls") or {}).values()):
+        print(f"page {GLOBAL_PAGE} already has buttons "
+              f"(name={existing.get('name')!r}) — refusing to overwrite it.")
+        return 1
 
+    p12 = cfg["pages"][PTZ_PAGE]
+    grid_size = p12.get("gridSize", {"minColumn": 0, "maxColumn": 7,
+                                     "minRow": 0, "maxRow": 3})
+
+    # The tracking page puts one camera per column starting at column 1, because column 0
+    # carries page navigation. On an 8-wide XL that tops out at SEVEN cameras. An eighth
+    # would be written to column 8, which does not exist — Companion would silently drop
+    # it and the deck would come up a camera short with no error. Fail here instead.
+    max_cams = grid_size["maxColumn"] - grid_size["minColumn"]      # one column reserved
+    if len(CAMS) > max_cams:
+        print(f"{len(CAMS)} cameras will not fit: the tracking page has "
+              f"{max_cams} usable columns (column {grid_size['minColumn']} is page nav).\n"
+              f"Split them across two tracking pages, or drop a per-camera row to free "
+              f"column {grid_size['minColumn']} — this needs a layout decision, not a guess.")
+        return 1
+
+    # ---- page 12: one column per camera, four per-camera actions down the rows -------
+    # Seven cameras fill columns 1-7, so column 0 is the only space left and it carries
+    # page navigation. The ALL buttons that used to live in columns 6-7 move to their own
+    # page (below) — they are not dropped.
+    p12["name"] = "PTZ Tracking"
+    grid = {"0": {}, "1": {}, "2": {}, "3": {}}
     for col, (label, i) in enumerate(CAMS, start=1):
-        r3[str(col)] = button(
+        grid["0"][str(col)] = button(
+            f"{label}\\nTRACK", http_id, [f"{SERVER}/toggle/{i}"],
+            [when(f"cam{i}", st, c) for st, c in STATE_COLORS.items()])
+        grid["1"][str(col)] = button(
+            f"{label}\\nSET HOME", http_id, [f"{SERVER}/sethome/{i}"], bg=0x3A3A3A)
+        grid["2"][str(col)] = button(
+            f"{label}\\nCLAIM", http_id, [f"{SERVER}/take/{i}"], bg=AMBER)
+        grid["3"][str(col)] = button(
             f"{label}\\n$(internal:custom_cam{i}_mode)", http_id, [f"{SERVER}/mode/{i}"],
             [when(f"cam{i}_mode", m, c) for m, c in MODE_COLORS.items()])
-    r3["0"] = button("MODE\\nALL", http_id, [f"{SERVER}/mode/all"])
-
-    grid["0"]["6"] = button("TRACK\\nALL", http_id, [f"{SERVER}/start"], bg=GREEN)
-    grid["1"]["6"] = button("STOP\\nALL", http_id, [f"{SERVER}/stop"], bg=RED)
-    grid["2"]["6"] = button("AUTO\\nALL", http_id, [f"{SERVER}/auto"])
-    grid["0"]["7"] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing"], bg=0x2C3E50)
-    # Hand every camera to the RP150 at once, with no homing move. The panic button.
-    grid["1"]["7"] = button("CLAIM\\nALL", http_id, [f"{SERVER}/take"], bg=AMBER)
-    grid["2"]["7"] = {"type": "pageup"}          # -> page 13, the shots
+    grid["0"]["0"] = {"type": "pageup"}          # -> page 13, the shots
+    grid["3"]["0"] = {"type": "pagedown"}        # <- page 11
+    p12["controls"] = grid
+    p12["gridSize"] = grid_size
 
     # ---- page 13: one column per camera; recall on top, store beneath ---------------
     shots = {"0": {}, "1": {}, "2": {}, "3": {}}
@@ -174,22 +226,59 @@ def main() -> int:
             shots[str(slot)][str(col)] = button(
                 f"SET {label}\\n{['WIDE', 'MED', 'TIGHT'][slot - 1]}", http_id,
                 [f"{SERVER}/setshot/{i}/{slot}"], bg=0x3A3A3A)
+    shots["0"]["7"] = {"type": "pageup"}         # -> page 14, the ALL buttons
     shots["3"]["7"] = {"type": "pagedown"}       # <- back to page 12
 
     cfg["pages"][SHOT_PAGE] = {
-        "name": "PTZ Shots",
-        "controls": shots,
-        "gridSize": p12.get("gridSize", {"minColumn": 0, "maxColumn": 7,
-                                         "minRow": 0, "maxRow": 3}),
+        "name": "PTZ Shots", "controls": shots, "gridSize": grid_size,
     }
+
+    # ---- page 14: the ALL buttons, evicted from page 12 by the seventh camera --------
+    glob = {"0": {}, "1": {}, "2": {}, "3": {}}
+    glob["0"]["0"] = button("TRACK\\nALL", http_id, [f"{SERVER}/start"], bg=GREEN)
+    glob["0"]["1"] = button("STOP\\nALL", http_id, [f"{SERVER}/stop"], bg=RED)
+    glob["0"]["2"] = button("AUTO\\nALL", http_id, [f"{SERVER}/auto"])
+    # Hand every camera to the RP150 at once, with no homing move. The panic button.
+    glob["0"]["3"] = button("CLAIM\\nALL", http_id, [f"{SERVER}/take"], bg=AMBER)
+    glob["1"]["0"] = button("MODE\\nALL", http_id, [f"{SERVER}/mode/all"])
+    # Learn Framing reads whatever the camera is SHOWING, so a tracking camera teaches it
+    # its own output and the framing ratchets looser every press. Keep it away from the
+    # per-camera page so it cannot be hit by accident mid-show: TAKE the camera first.
+    glob["1"]["1"] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing"],
+                            bg=0x2C3E50)
+    glob["3"]["7"] = {"type": "pagedown"}        # <- back to page 13
+
+    cfg["pages"][GLOBAL_PAGE] = {
+        "name": "PTZ Global", "controls": glob, "gridSize": grid_size,
+    }
+
+    # ---- verify we touched nothing but our own pages --------------------------------
+    ours = {PTZ_PAGE, SHOT_PAGE, GLOBAL_PAGE}
+    damaged = []
+    for pg, before in original["pages"].items():
+        if pg in ours:
+            continue
+        after = cfg["pages"].get(pg)
+        if after != before:
+            damaged.append(pg)
+    if damaged:
+        print(f"REFUSING TO WRITE — pages {damaged} changed but are not ours")
+        return 1
+    lost = [v for v in original.get("custom_variables", {}) if v not in cv]
+    if lost:
+        print(f"REFUSING TO WRITE — custom variables would be lost: {lost}")
+        return 1
 
     with open(OUT, "w") as f:
         json.dump(cfg, f)
-    n12 = sum(len(r) for r in grid.values())
-    n13 = sum(len(r) for r in shots.values())
+    counts = {PTZ_PAGE: grid, SHOT_PAGE: shots, GLOBAL_PAGE: glob}
     print(f"\nwrote {OUT}")
-    print(f"  page {PTZ_PAGE}: {n12} buttons   page {SHOT_PAGE}: {n13} buttons")
-    print(f"  variables: {', '.join(added) if added else 'none needed'}")
+    for pg, g in counts.items():
+        print(f"  page {pg} ({cfg['pages'][pg]['name']}): "
+              f"{sum(len(r) for r in g.values())} buttons")
+    print(f"  cameras: {', '.join(f'{lbl}=.{i}' for lbl, i in CAMS)}")
+    print(f"  variables added: {', '.join(added) if added else 'none needed'}")
+    print(f"  other pages verified unchanged: {len(original['pages']) - len(ours & set(original['pages']))}")
     return 0
 
 

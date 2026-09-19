@@ -21,6 +21,7 @@ from .controller import TrackController
 from .filter import AlphaBetaTracker
 from .limits import ramp_axis, soft_limit
 from . import framing, reid
+from .floor import FloorCal, filter_on_floor
 from .select import filter_candidates, keep_lock, pick_target
 
 
@@ -79,6 +80,7 @@ class TrackingLoop:
                  reid_min_score: float = 0.55, reid_appearance_w: float = 0.65,
                  reid_search: float = 0.5,
                  read_position=None, read_zoom=None, limit_poll_s: float = 0.3,
+                 floor_cal: FloorCal | None = None,
                  override=None, clock=time.monotonic) -> None:
         self.source = source
         self.detector = detector
@@ -114,6 +116,9 @@ class TrackingLoop:
         self._last_limit_poll: float | None = None
         self._real_pt: tuple[float, float] | None = None
         self._real_zoom: float | None = None
+        # Floor constraint: rejects detections that are not standing on the stage floor
+        # (i.e. people shown on an LED wall). None or uncalibrated = no filtering at all.
+        self.floor_cal = floor_cal
         self._est_pan = 0.0   # normalized position estimate for soft limits
         self._est_tilt = 0.0
         self.override = override
@@ -198,6 +203,27 @@ class TrackingLoop:
         self.filter.reset()
         self._locked = None
 
+    def _poll_real(self, now: float) -> None:
+        """Refresh the cached real pan/tilt/zoom, at most once per poll interval.
+
+        Extracted from the limit check because the floor guard needs the same telemetry
+        and the two must not poll the camera twice per step — the AW head enforces a
+        minimum gap between requests, and doubling the query rate steals from it.
+        """
+        if self.read_position is None:
+            return
+        if (self._last_limit_poll is not None
+                and (now - self._last_limit_poll) < self._limit_poll_s):
+            return
+        self._last_limit_poll = now
+        pos = self.read_position()
+        if pos is not None:
+            self._real_pt = pos
+        if self.read_zoom is not None:
+            z = self.read_zoom()
+            if z is not None:
+                self._real_zoom = z
+
     def _limit_position(self, now: float, dt: float, cmd: PanTiltZoom) -> tuple[float, float]:
         """Camera pan/tilt for the limit check — real position if we can read it.
 
@@ -206,17 +232,7 @@ class TrackingLoop:
         error accumulates. Reading ``#PTD`` keeps the guard honest over a long show.
         """
         if self.read_position is not None:
-            due = (self._last_limit_poll is None
-                   or (now - self._last_limit_poll) >= self._limit_poll_s)
-            if due:
-                self._last_limit_poll = now
-                pos = self.read_position()
-                if pos is not None:
-                    self._real_pt = pos
-                if self.read_zoom is not None:
-                    z = self.read_zoom()
-                    if z is not None:
-                        self._real_zoom = z
+            self._poll_real(now)
             if self._real_pt is not None:
                 return self._real_pt
         self._est_pan = _clamp(self._est_pan + cmd.pan * self.limit_pan_rate * dt, -1.0, 1.0)
@@ -269,7 +285,17 @@ class TrackingLoop:
             det_frame = _boost(frame) if self.boost else frame
             boxes = filter_candidates(self.detector.detect(det_frame), fw, fh,
                                       roi=self.roi, max_h=self.max_box_height)
+            # Everything the detector found stays in _candidates, because click-to-follow
+            # is the operator saying "that one" and must be able to override this guard —
+            # if the floor line is ever miscalibrated, they can still pick a real person.
             self._candidates = boxes
+            # Automatic selection only sees subjects standing on the stage floor. A face
+            # on the LED wall is a perfectly good detection; it just isn't a person here.
+            if self.floor_cal is not None and self.floor_cal.usable:
+                self._poll_real(now)
+                cam_tilt = self._real_pt[1] if self._real_pt is not None else None
+                boxes = filter_on_floor(boxes, fh, cam_tilt, self._real_zoom,
+                                        self.floor_cal)
             detected = self._select(boxes, fw, fh, frame)
             if detected is not None:
                 if self.cowboy:

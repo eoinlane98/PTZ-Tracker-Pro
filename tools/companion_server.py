@@ -61,21 +61,64 @@ try:
 except ImportError:
     pass
 
+# The ONNX patch above only covers the ORT session — and that is NOT where the CPU goes.
+# Ultralytics runs its pre/post-processing (letterbox, NMS) in torch, which defaults to one
+# thread per physical core. Measured on this rig, one detector at imgsz 640:
+#     torch default (8 threads):  76.4 ms/frame, 598 ms CPU  -> ~783% CPU
+#     torch pinned to 1 thread:   74.8 ms/frame,  74 ms CPU  -> ~ 99% CPU
+# Identical wall-clock, 8x the CPU. The tensors here are far too small for that parallelism
+# to buy anything, but it starves every other camera's detector, which is why a single
+# tracking camera was eating half the machine. Same lesson as the ONNX pinning: benchmark
+# the workload, not the component.
+# Pinning it once is NOT enough: ultralytics calls torch.set_num_threads() itself on the
+# FIRST predict(), silently putting it back to 8. Measured: 1 before the first frame, 8
+# after. So pin it and then neuter the setter, the same way the ORT constructor is patched
+# above. Both must be pinned together — either one left open costs ~790% on its own.
+#     ORT pinned + torch default : 76.4 ms/frame, ~783% CPU
+#     ORT default + torch pinned : 23.7 ms/frame, ~792% CPU
+#     BOTH pinned                : 71.1 ms/frame, ~100% CPU  <- 14.1 Hz/camera on one core
+try:
+    import torch as _torch
+
+    _torch.set_num_threads(1)
+    _torch.set_num_threads = lambda *_a, **_k: None
+except ImportError:
+    pass
+
 from ptztrack import config as cfgmod
-from ptztrack.track import framing
+from ptztrack.track import floor, floorcal, framing
 from ptztrack.track.profiles import (DEFAULT_PROFILE, PROFILE_ORDER, PROFILES,
                                      profile_size)
 from ptztrack.cli import _make_loop
 from ptztrack.models import PanTiltZoom
 from ptztrack.ui.preview import draw_overlay
 
-HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.14", "192.168.0.15", "192.168.0.22"]
+# Ordered by the operator's CAMERA NUMBER, not by IP — the numbering follows how the
+# cameras are physically laid out in the room, which is the only order that matters at the
+# desk. Keeping HOSTS in this order means the positional ids fall out for free:
+# ID_TO_HOST["1"] is Cam 1, ["7"] is Cam 7 (see the enumerate() below), and the dashboard
+# renders the tiles left-to-right in the same order the operator counts them.
+#          Cam 1   Cam 2   Cam 3   Cam 4   Cam 5   Cam 6   Cam 7   Cam 8
+#           .14     .22     .12     .13     .11     .15     .16     .10
+# Cam 7 was moved .10 -> .16 to free .10, which turned out to be where the eighth camera
+# had been hiding all along (it lost every ARP race to Cam 7). Its stored home was
+# re-keyed .10 -> .16 in camera_homes.json at the same time so the framing followed the
+# camera rather than the address.
+HOSTS = ["192.168.0.14", "192.168.0.22", "192.168.0.12", "192.168.0.13",
+         "192.168.0.11", "192.168.0.15", "192.168.0.16", "192.168.0.10"]
+
+# Display name per camera, keyed by last octet. The octet stays the identity everywhere
+# that matters mechanically (URLs, stored homes/shots/limits, Companion variables) so a
+# rename is purely cosmetic and never re-keys a stored shot.
+CAM_LABELS = {cid_: str(n) for n, cid_ in
+              enumerate(["14", "22", "12", "13", "11", "15", "16", "10"], 1)}
 PORT = 8765
 LOOP_HZ = 15.0
 COMPANION_URL = "http://localhost:8000"
 HOMES_FILE = "camera_homes.json"
 LIMITS_FILE = "camera_limits.json"
 SHOTS_FILE = "camera_shots.json"
+FLOOR_FILE = "camera_floor.json"
 SHOT_NAMES = ["WIDE", "MED", "TIGHT"]   # three stored shots per camera
 SHOT_SPEED = 0x0F                       # absolute-recall speed (smooth, not a snap)
 LEARNED_FILE = "learned_framing.json"   # a framing rule copied from a shot YOU dialled in
@@ -162,6 +205,23 @@ def save_homes() -> None:
         print(f"could not save homes: {e}", flush=True)
 
 
+def load_floor_cals() -> dict:
+    """Per-camera stage-floor calibration; missing or malformed = uncalibrated.
+
+    Uncalibrated is a fully supported state — the guard fails open — so a bad file must
+    never stop the server arming cameras.
+    """
+    return floor.load_all(_load_json(FLOOR_FILE))
+
+
+def save_floor_cals() -> None:
+    try:
+        with open(FLOOR_FILE, "w") as f:
+            json.dump(floor.dump_all(floor_cal), f, indent=2)
+    except Exception as e:
+        print(f"could not save floor calibration: {e}", flush=True)
+
+
 def make_cfg(host: str):
     c = cfgmod.load("config.toml")
     c.camera.host, c.camera.backend, c.camera.scheme = host, "aw", "http"
@@ -169,7 +229,14 @@ def make_cfg(host: str):
     c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
     c.video.width, c.video.height = 640, 360
     c.detect.backend, c.detect.model = "yolo", MODEL   # ONNX: ~2.5x faster than .pt here
-    c.detect.scale_width, c.detect.imgsz = 0, 384
+    # The RTSP feed (stream_3) is only 640x360, so inferring at 384 letterboxed it down to
+    # 384x216 and threw away ~40% of the linear detail WHILE TRACKING — exactly when the
+    # subject is smallest and hardest to hold. That produced constant "subject lost 6s ->
+    # drift home" thrash: marginal detection, bail, re-acquire at the better 640, repeat.
+    # Match the source instead. Costs inference time only (no extra RTSP decode), and only
+    # on cameras actually tracking; acquisition already ran at 640, so the dynamic ONNX
+    # model is known to accept this size.
+    c.detect.scale_width, c.detect.imgsz = 0, 640
     c.detect.imgsz_acquire = 640   # find a small/dark subject from a wide shot
     c.detect.boost = True          # stage lighting is dark; lifts a dark subject's score
     c.track.target_mode, c.track.roi = "group", [0.0, 0.30, 1.0, 1.0]
@@ -177,7 +244,14 @@ def make_cfg(host: str):
     c.track.max_box_height, c.track.lead_gain = 0.0, 0.0
     c.track.headroom = 0.12
     c.track.filter_alpha, c.track.filter_beta = 0.5, 0.1
-    c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 0.0
+    # Detect at half the control rate. Inferring at 640 (above) costs ~620% CPU per camera
+    # at the full 15 Hz, which left room for only ~2 concurrent trackers — not the 3-4 the
+    # show needs. Detection is the expensive half; the control loop is cheap and keeps
+    # running at LOOP_HZ, predicting between detections via the alpha-beta filter. Safe
+    # because the 0.133s detect period is far inside lost_grace_s (0.6s), so a skipped
+    # step never reads as a lost subject. Buys back detail-vs-concurrency without
+    # sacrificing resolution.
+    c.track.loop_hz, c.track.detect_hz = LOOP_HZ, 7.5
     c.track.override_enabled = True
     c.track.override_cooldown_s = 3.0
     c.track.override_poll_s = 0.15
@@ -331,6 +405,9 @@ def _arm(h: str, quiet: bool = False) -> bool:
         return False
     with _arm_lock:
         home.setdefault(h, saved_homes.get(h) or (pos[0], pos[1], zoom))
+        # Re-attached on every arm, so a re-armed camera keeps its floor guard and a
+        # freshly calibrated one picks it up without a restart.
+        lp.floor_cal = floor_cal.get(h)
         loops[h] = lp
         cam_lock.setdefault(h, threading.Lock())
         apply_limits(h)
@@ -392,6 +469,7 @@ if learned.get("full"):
           f"{1 - _lf['headroom'] - _lf['footroom']:.2f})", flush=True)
 
 saved_homes = load_homes()
+floor_cal = load_floor_cals()     # host -> FloorCal; absent = guard inactive for that cam
 limits = {h: {**DEFAULT_LIMITS, **_load_json(LIMITS_FILE).get(h, {})} for h in HOSTS}
 _saved_shots = _load_json(SHOTS_FILE)
 shots = {h: (_saved_shots.get(h) or [None] * len(SHOT_NAMES)) for h in HOSTS}
@@ -928,6 +1006,98 @@ def sethome_cam(h: str) -> str:
     return f"home={pos[0]:.3f},{pos[1]:.3f},z={z}"
 
 
+def calibrate_scale(h: str) -> str:
+    """Measure pixels-per-tilt across the zoom range for this camera.
+
+    Moves the camera: it nudges tilt at several zoom levels and puts it back each time,
+    so do NOT run this on a camera that is on air. Takes roughly a minute. Levels with
+    nothing to correlate (a plain drape fills the frame) are skipped rather than guessed,
+    so a partial curve is a normal result.
+    """
+    lp = loops.get(h)
+    if lp is None:
+        return "offline"
+    if cam_state.get(h) == "tracking":
+        return "busy — stop tracking first"
+
+    cam = lp.camera
+    with cam_lock[h]:
+        prev_zoom = cam.query_zoom()
+        curve = floorcal.sweep(
+            capture=lp.source.read,
+            read_tilt=lambda: (cam.query_position() or (None, None))[1],
+            goto_tilt=lambda t: cam.recall_position(
+                (cam.query_position() or (0.0, 0.0))[0], t, SHOT_SPEED),
+            read_zoom=cam.query_zoom,
+            goto_zoom=cam.recall_zoom,
+            log=lambda m: print(f"cam {cid(h)} calibrate: {m}", flush=True),
+        )
+        if prev_zoom is not None:
+            cam.recall_zoom(prev_zoom)
+
+    if not curve:
+        return "failed — nothing measurable (no texture in frame?)"
+    existing = floor_cal.get(h) or floor.FloorCal()
+    floor_cal[h] = floor.FloorCal(curve=curve, floor_tilt=existing.floor_tilt,
+                                  margin=existing.margin)
+    lp.floor_cal = floor_cal[h]
+    save_floor_cals()
+    print(f"cam {cid(h)} scale calibrated: {len(curve)} points", flush=True)
+    return f"scale={len(curve)} points" + ("" if existing.floor_tilt is not None
+                                           else " — now set the floor")
+
+
+def calibrate_floor(h: str) -> str:
+    """Record the stage floor from a subject standing at the BACK of the stage.
+
+    Their feet are the highest anything standing on the floor can appear, so everything
+    above becomes 'not on the floor' — which is what rejects the LED wall. Needs the
+    scale curve first, and needs someone actually detected in frame.
+    """
+    lp = loops.get(h)
+    if lp is None:
+        return "offline"
+    cal = floor_cal.get(h)
+    if cal is None or not cal.curve:
+        return "run scale calibration first"
+
+    started = cam_state.get(h) == "idle"
+    if started:
+        start_cam(h)                       # an idle loop is not detecting anything yet
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            r = last_result.get(h)
+            if r is not None and r.candidates:
+                break
+            time.sleep(0.05)
+
+    res = last_result.get(h)
+    cands = list(res.candidates) if res is not None else []
+    # Whatever happens next, put the camera back as we found it. Calibration is a setup
+    # action; leaving a camera tracking because a measurement failed is how a head ends
+    # up quietly driving itself somewhere during a rehearsal.
+    if started:
+        stop_cam(h)
+    if not cands:
+        return "no subject detected — stand someone at the back of the stage"
+    # Lowest feet in frame = the subject standing furthest downstage would be wrong here;
+    # we want whoever is highest, i.e. furthest BACK, as the limit.
+    subject = min(cands, key=lambda b: b.y + b.h)
+    pos, zoom = lp.camera.query_position(), lp.camera.query_zoom()
+    if pos is None or zoom is None:
+        return "no position telemetry"
+
+    ft = floor.calibrate_floor_from(subject, lp.source.height, pos[1], zoom, cal.curve)
+    if ft is None:
+        return "could not place the floor at this zoom"
+    floor_cal[h] = floor.FloorCal(curve=cal.curve, floor_tilt=ft, margin=cal.margin)
+    lp.floor_cal = floor_cal[h]
+    save_floor_cals()
+    print(f"cam {cid(h)} floor set -> tilt={ft:.4f} "
+          f"(from feet at y={subject.y + subject.h:.0f})", flush=True)
+    return f"floor={ft:.4f}"
+
+
 def follow_cam(h: str, x: float, y: float) -> str:
     """FOLLOW THAT PERSON: lock onto the subject nearest the clicked point.
 
@@ -997,22 +1167,39 @@ def auto_cam(h: str) -> str:
 # ---------------------------------------------------------------- dashboard
 DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multiview</title>
 <style>
- body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif}
- h1{font-size:16px;margin:10px 14px;font-weight:600}
+ html,body{height:100%}
+ body{margin:0;background:#111;color:#eee;font:14px system-ui,sans-serif;
+      display:flex;flex-direction:column;overflow:hidden}
+ h1{font-size:13px;margin:0;padding:5px 10px;font-weight:600;flex:0 0 auto}
  h1 span{color:#777;font-weight:400}
- .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:10px;padding:0 10px 14px}
- .tile{background:#000;border:1px solid #333;border-radius:8px;overflow:hidden}
- .tile img{width:100%;display:block;background:#000;cursor:crosshair}
- .bar{display:flex;align-items:center;gap:8px;padding:7px 10px;background:#1a1a1a}
+ /* Fixed 4-across multiview that FILLS the window. The grid takes all height the header
+    leaves (flex:1 + min-height:0, which is what actually lets a grid shrink inside a flex
+    column) and splits it equally between rows, so tiles grow with the window instead of
+    sitting at a fixed 420px. Seven cameras land as 4 + 3; it becomes a true 4x4 at 16. */
+ .grid{flex:1 1 auto;min-height:0;display:grid;
+       grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr;
+       gap:5px;padding:0 5px 5px}
+ .tile{background:#000;border:1px solid #333;border-radius:6px;overflow:hidden;
+       display:flex;flex-direction:column;min-height:0}
+ /* contain, never cover: a multiview must not crop the frame the operator is judging.
+    The letterbox bars this creates are why follow() can no longer treat the element rect
+    as the video rect — see the note there. */
+ .tile img{flex:1 1 auto;min-height:0;width:100%;height:100%;object-fit:contain;
+           display:block;background:#000;cursor:crosshair}
+ .bar{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:4px 8px;background:#1a1a1a}
  .name{font-weight:600}
+ /* keep the IP visible but quiet: the operator works in camera numbers, but every
+    diagnostic (logs, URLs, stored shots) is keyed by octet, so hiding it entirely
+    makes "cam 3 is offline" impossible to act on. */
+ .ip{font-size:11px;color:#777;margin-left:-4px}
  .badge{font-size:11px;padding:2px 8px;border-radius:99px;text-transform:uppercase;letter-spacing:.04em}
  .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
  .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
  .locked{background:#7d3fbf;color:#fff}.offline{background:#8a1f1f;color:#fff}
  .waiting{background:#4a4a2a;color:#e8e0a0}
  .sp{flex:1}
- button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;
-        padding:4px 10px;cursor:pointer;font-size:12px}
+ button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:5px;
+        padding:3px 7px;cursor:pointer;font-size:11px;white-space:nowrap}
  button:hover{background:#383838}
 </style>
 <h1>PTZ Tracker — live multiview
@@ -1020,14 +1207,26 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
 <div class=grid id=g></div>
 <script>
 const cams = CAMS;
+const labels = LABELS;          // octet -> operator's camera number
 const g = document.getElementById('g');
+// Browsers cap concurrent HTTP/1.1 connections at ~6 PER ORIGIN, and an MJPEG <img> holds
+// one open FOREVER. At six cameras that ceiling is hit exactly and the last tile never gets
+// a connection — it just stays blank, which looks like a dead camera. "localhost" and
+// "127.0.0.1" are distinct origins to the browser but the same server here, so alternating
+// between them doubles the budget to 12: enough for eight tiles plus the status polling.
+const PV_PORT  = location.port || '8765';
+const PV_HOSTS = ['127.0.0.1', 'localhost'];
+function previewUrl(c){
+  const h = PV_HOSTS[Math.max(0, cams.indexOf(c)) % PV_HOSTS.length];
+  return `http://${h}:${PV_PORT}/preview/${c}?t=${Date.now()}`;
+}
 for (const c of cams) {
   g.insertAdjacentHTML('beforeend', `
    <div class=tile>
-     <img src="/preview/${c}" id="img${c}" title="click a person to follow them"
+     <img src="${previewUrl(c)}" id="img${c}" title="click a person to follow them"
           onclick="follow(event, '${c}')">
      <div class=bar>
-       <span class=name>CAM ${c}</span>
+       <span class=name>CAM ${labels[c] || c}</span><span class=ip>.${c}</span>
        <span class="badge idle" id="s${c}">idle</span>
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
@@ -1049,14 +1248,24 @@ function setShot(c){
   if (n) fetch('/setshot/' + c + '/' + n);
 }
 function follow(ev, c){
-  const r = ev.target.getBoundingClientRect();
-  const x = (ev.clientX - r.left) / r.width;
-  const y = (ev.clientY - r.top) / r.height;
+  const img = ev.target;
+  const r = img.getBoundingClientRect();
+  // The tile is now window-sized, so object-fit:contain letterboxes the 16:9 frame inside
+  // it and the ELEMENT rect is no longer the VIDEO rect. Using the element rect would
+  // offset and rescale every click — the tracker would lock onto whoever happens to be at
+  // the wrong coordinates, silently. Recover the real video rect from the natural size.
+  const nw = img.naturalWidth, nh = img.naturalHeight;
+  if (!nw || !nh) return;                       // stream not up yet; nothing to aim at
+  const s = Math.min(r.width / nw, r.height / nh);
+  const vw = nw * s, vh = nh * s;
+  const x = (ev.clientX - (r.left + (r.width  - vw) / 2)) / vw;
+  const y = (ev.clientY - (r.top  + (r.height - vh) / 2)) / vh;
+  if (x < 0 || x > 1 || y < 0 || y > 1) return; // clicked a letterbox bar, not the picture
   fetch(`/follow/${c}?x=${x.toFixed(4)}&y=${y.toFixed(4)}`);
 }
 function reload(c){
   const img = document.getElementById('img'+c);
-  if (img) img.src = `/preview/${c}?t=${Date.now()}`;
+  if (img) img.src = previewUrl(c);   // same origin-spreading as the initial load
 }
 // An MJPEG <img> does not reconnect on its own: if the server restarts, the stream just
 // freezes and the tile shows a dead frame forever. Watch for the server going away and
@@ -1070,6 +1279,12 @@ async function poll(){
   try{
     const t = await (await fetch('/status')).text();
     if (down) { down = false; cams.forEach(reload); }
+    // The tile list is baked into this page when it is served. Adding a camera to HOSTS and
+    // restarting therefore leaves any OPEN dashboard permanently one tile short — which
+    // looks exactly like "the new camera isn't showing up" when the rig is in fact fine.
+    // If the server reports an id this page has no tile for, re-render by reloading once.
+    const ids = t.trim().split('\\n').map(l => l.split(':')[0]).filter(Boolean);
+    if (ids.some(id => !cams.includes(id))) { location.reload(); return; }
     for (const line of t.trim().split('\\n')) {
       const [id, st] = line.split(':');
       const el = document.getElementById('s'+id);
@@ -1120,7 +1335,14 @@ class Handler(BaseHTTPRequestHandler):
                 if lp is not None:
                     res = last_result.get(h)
                     if res is not None and res.frame is not None:
-                        img = draw_overlay(res.frame, res, None, 0.0, lp.roi)
+                        # Show where the floor guard's line sits, so what it rejects is
+                        # visible rather than mysterious.
+                        _pt = lp._real_pt
+                        fy = floor.floor_line_y(
+                            res.frame.shape[0], _pt[1] if _pt else None,
+                            lp._real_zoom, lp.floor_cal)
+                        img = draw_overlay(res.frame, res, None, 0.0, lp.roi,
+                                           floor_y=fy)
                     else:
                         img = lp.source.read()
                 if img is not None:
@@ -1147,7 +1369,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if cmd in ("", "dashboard"):
             ids = json.dumps([cid(h) for h in HOSTS])
-            return self._ok(DASH_HTML.replace("CAMS", ids), "text/html; charset=utf-8")
+            labels = json.dumps({cid(h): CAM_LABELS.get(cid(h), cid(h)) for h in HOSTS})
+            return self._ok(DASH_HTML.replace("CAMS", ids).replace("LABELS", labels),
+                            "text/html; charset=utf-8")
 
         if cmd == "preview":
             h = ID_TO_HOST.get(arg or "")
@@ -1198,6 +1422,13 @@ class Handler(BaseHTTPRequestHandler):
             if cmd == "setshot":
                 return self._ok(f"{arg}:{setshot_cam(h, n or 0)}")
             return self._ok(f"{arg}:{shot_cam(h, n)}")
+
+        # Calibration is per-camera only and never "all": calscale MOVES the camera, and
+        # doing that to every camera at once is not something to reach by omitting an id.
+        if cmd in ("calscale", "calfloor"):
+            fn = {"calscale": calibrate_scale, "calfloor": calibrate_floor}[cmd]
+            h = ID_TO_HOST.get(arg or "")
+            return self._ok(f"{arg}:{fn(h)}") if h else self._not_found()
 
         if cmd in ("start", "stop", "toggle", "sethome", "take", "auto"):
             fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam,

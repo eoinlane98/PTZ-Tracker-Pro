@@ -24,16 +24,29 @@ def _status(result) -> tuple[str, tuple[int, int, int]]:
 
 
 def draw_overlay(frame, result, fps: float | None = None, target_size: float = 0.0,
-                 roi: tuple[float, float, float, float] | None = None):
+                 roi: tuple[float, float, float, float] | None = None,
+                 floor_y: float | None = None):
     """Return an annotated copy of ``frame`` for the given :class:`StepResult`.
 
     ``target_size`` (>0) draws the desired subject-height framing guide for the
-    zoom-to-size feature. ``roi`` (if given) draws the tracking zone.
+    zoom-to-size feature. ``roi`` (if given) draws the tracking zone. ``floor_y`` (if
+    given) draws the calibrated stage-floor line: automatic selection ignores anything
+    whose FEET are above it, which is how people shown on an LED wall are rejected.
+    Drawing it is not decoration — an invisible filter is untrustworthy, and the ROI
+    crop that silently deleted subjects went unnoticed for a whole show precisely
+    because nothing on screen showed where its edge was.
     """
     import cv2
 
     img = frame.copy()
     h, w = img.shape[:2]
+
+    # stage floor line — feet above this are not standing on the floor
+    if floor_y is not None and -h < floor_y < 2 * h:
+        fy = int(max(0, min(h - 1, floor_y)))
+        cv2.line(img, (0, fy), (w, fy), (90, 170, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, "FLOOR", (6, max(12, fy - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (90, 170, 255), 1)
 
     # tracking zone (subjects outside it are ignored — e.g. foreground audience)
     if roi is not None:

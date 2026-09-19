@@ -20,3 +20,5 @@ learned_framing.json
 
 # Contains the whole live Companion show config — not ours to publish
 *.companionconfig
+camera_floor.json
+*.bak
