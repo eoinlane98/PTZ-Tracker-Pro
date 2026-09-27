@@ -22,3 +22,4 @@ learned_framing.json
 *.companionconfig
 camera_floor.json
 *.bak
+recordings/
