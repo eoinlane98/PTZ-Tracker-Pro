@@ -139,3 +139,63 @@ def test_reset_clears_the_filtered_derivative():
     assert pid.step(1.0, 0.1) != 0.0                  # filter still carries the transient
     pid.reset()
     assert pid.step(1.0, 0.1) == 0.0                  # first step after reset has no D
+
+
+# ---- hold hysteresis: a still subject must leave the camera still ----------------
+
+def _pan(c, ex, dt=1.0 / 15):
+    return c.update(FrameError(ex=ex, ey=0.0, size=0.0), dt).pan
+
+
+def test_once_moving_it_recentres_inside_the_zone_instead_of_stopping_on_its_edge():
+    """A single threshold parks the subject on the dead-zone edge, where wobble restarts it."""
+    c = TrackController(ControllerConfig(deadzone_x=0.1, settle_ratio=0.4, max_slew=1.0))
+    assert _pan(c, 0.15) != 0.0              # outside: starts
+    assert _pan(c, 0.08) != 0.0              # back inside the zone but not settled: keeps going
+    assert _pan(c, 0.03) == 0.0              # inside the settle band: holds
+    assert c.holding("pan")
+
+
+def test_holding_axis_ignores_wobble_inside_the_dead_zone():
+    c = TrackController(ControllerConfig(deadzone_x=0.1, max_slew=1.0))
+    for ex in (0.09, -0.08, 0.095, -0.09, 0.07):
+        assert _pan(c, ex) == 0.0
+
+
+def test_an_axis_that_stops_making_progress_gives_up_and_holds():
+    """Near-stop drives barely move an AW head; creeping forever is not holding still."""
+    cfg = ControllerConfig(deadzone_x=0.1, settle_timeout_s=1.0, max_slew=1.0)
+    c = TrackController(cfg)
+    outs = [_pan(c, 0.2, dt=0.1) for _ in range(15)]   # error never shrinks
+    assert outs[0] != 0.0
+    assert outs[-1] == 0.0 and c.holding("pan")
+
+
+def test_after_a_stall_only_real_subject_motion_restarts_the_axis():
+    cfg = ControllerConfig(deadzone_x=0.1, settle_timeout_s=1.0, restart_margin=0.5,
+                           max_slew=1.0)
+    c = TrackController(cfg)
+    for _ in range(15):
+        _pan(c, 0.2, dt=0.1)                 # stalls at 0.2 -> restart needs > 0.25
+    assert _pan(c, 0.23, dt=0.1) == 0.0      # wobble past the dead-zone: still holding
+    assert _pan(c, 0.30, dt=0.1) != 0.0      # the subject actually moved: follow
+
+
+def test_a_subject_that_keeps_walking_is_followed_not_given_up_on():
+    """Stall detection must not fire while the error is genuinely closing."""
+    cfg = ControllerConfig(deadzone_x=0.05, settle_timeout_s=1.0, max_slew=1.0)
+    c = TrackController(cfg)
+    ex = 0.6
+    for _ in range(40):                      # error shrinks steadily as we catch up
+        assert _pan(c, ex, dt=0.1) != 0.0
+        ex *= 0.93
+        if ex < 0.05:
+            break
+
+
+def test_zoom_uses_the_same_hold():
+    cfg = ControllerConfig(target_size=0.6, size_deadzone=0.06, settle_timeout_s=1.0,
+                           max_slew=1.0)
+    c = TrackController(cfg)
+    zs = [c.update(FrameError(0.0, 0.0, 0.50), 0.1).zoom for _ in range(15)]
+    assert zs[0] != 0.0 and zs[-1] == 0.0    # stalled one dead-zone off: stops hunting
