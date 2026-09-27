@@ -23,22 +23,44 @@ class PID:
     ki: float = 0.0
     kd: float = 0.0
     i_clamp: float = 1.0  # clamp the integral term to avoid windup
+    # Low-pass applied to the derivative term, as an EMA weight on each new sample.
+    # 1.0 = the raw difference (no filtering); smaller = smoother, ~1/d_lowpass samples
+    # of averaging. See the note in step() for why this is not optional in practice.
+    d_lowpass: float = 1.0
 
     _i: float = field(default=0.0, init=False)
     _prev: float | None = field(default=None, init=False)
+    _d: float = field(default=0.0, init=False)
 
     def reset(self) -> None:
         self._i = 0.0
         self._prev = None
+        self._d = 0.0
 
     def step(self, error: float, dt: float) -> float:
+        """One PID step. ``error`` is the measured offset; the setpoint is always 0.
+
+        The derivative is LOW-PASSED, and that matters more here than in a textbook loop.
+        The error is not a smooth signal: the aim point comes from whichever boxes the
+        detector produced this frame, so it can move DISCONTINUOUSLY — group framing
+        re-picks its members every detection, and one extra body teleports the union box's
+        centre part-way across the stage. A raw difference reads that teleport as the
+        subject moving at enormous speed: a 0.375 jump at 15 Hz is a derivative of 5.6, so
+        even kd=0.08 contributes 0.45 of drive on its own — more than max_pan — and the
+        camera slams to full speed for a jump the subject never actually made. Filtering
+        costs almost nothing on real motion (a presenter walking is slow next to the
+        sample rate, so a low-pass passes it through essentially unchanged) and it is only
+        the single-sample spikes that get flattened, which is exactly the intent.
+        """
         if dt <= 0:
             dt = 1e-3
         self._i += error * dt
         self._i = max(-self.i_clamp, min(self.i_clamp, self._i))
-        d = 0.0 if self._prev is None else (error - self._prev) / dt
+        d_raw = 0.0 if self._prev is None else (error - self._prev) / dt
         self._prev = error
-        return self.kp * error + self.ki * self._i + self.kd * d
+        a = self.d_lowpass
+        self._d = d_raw if a >= 1.0 else self._d + a * (d_raw - self._d)
+        return self.kp * error + self.ki * self._i + self.kd * self._d
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -53,6 +75,11 @@ class ControllerConfig:
     max_pan: float = 0.8          # cap normalized drive (leave headroom under 1.0)
     max_tilt: float = 0.7
     max_slew: float = 0.15        # max change in normalized drive per call (smoothing)
+    # Low-pass on the pan/tilt derivative terms (EMA weight per sample, 1.0 = unfiltered).
+    # Stops a discontinuous jump in the aim point from spiking D straight into the drive
+    # cap — see PID.step. 0.3 is ~3 samples of averaging: invisible to a walking
+    # presenter at 15 Hz, and it flattens the one-frame spike that a target teleport makes.
+    d_lowpass: float = 0.3
     # PID gains per axis
     pan_kp: float = 1.4
     pan_ki: float = 0.0
@@ -77,8 +104,10 @@ class TrackController:
 
     def __init__(self, cfg: ControllerConfig | None = None) -> None:
         self.cfg = cfg or ControllerConfig()
-        self._pan = PID(self.cfg.pan_kp, self.cfg.pan_ki, self.cfg.pan_kd)
-        self._tilt = PID(self.cfg.tilt_kp, self.cfg.tilt_ki, self.cfg.tilt_kd)
+        self._pan = PID(self.cfg.pan_kp, self.cfg.pan_ki, self.cfg.pan_kd,
+                        d_lowpass=self.cfg.d_lowpass)
+        self._tilt = PID(self.cfg.tilt_kp, self.cfg.tilt_ki, self.cfg.tilt_kd,
+                         d_lowpass=self.cfg.d_lowpass)
         self._zoom = PID(self.cfg.zoom_kp)
         self._last = PanTiltZoom(0.0, 0.0, 0.0)
 
