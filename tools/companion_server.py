@@ -30,6 +30,16 @@ from __future__ import annotations
 
 import os
 os.environ.setdefault("OMP_NUM_THREADS", "1")
+# MUST be set before anything asks for proxy settings. On macOS, urllib.request.getproxies()
+# (which httpx calls too) falls through to the SystemConfiguration lookup when no *_proxy
+# variable is set. Once a process has made that call, on an IPv6-only uplink with NAT64
+# (a phone hotspot running CLAT46), getaddrinfo starts SYNTHESISING a NAT64 address for
+# IPv4 literals — "192.168.0.10" resolved to 2607:7700:…:c0a8:a, which routes out the
+# hotspot instead of down the camera LAN and times out. It hits every connection in the
+# process, ffmpeg's RTSP included, so every camera read as offline while curl and ping
+# were fine. (2026-09-27: the hotspot went IPv6-only mid-show and the server never
+# re-armed.) Any *_proxy variable in the environment short-circuits that lookup.
+os.environ.setdefault("no_proxy", "*")
 import json
 import threading
 import time
@@ -495,8 +505,13 @@ for _h in HOSTS:
     else:
         print(f"  cam {cid(_h)} OFFLINE — health monitor will keep retrying", flush=True)
 
+# No camera up is NOT a reason to exit. The health monitor below re-arms any camera that
+# comes back, but only if the process is still here to run it — exiting took the dashboard
+# and every deck button down with it, and a camera LAN that is flaky at the moment of
+# launch (it was, on the 2026-09-27 show) then meant no control surface at all.
 if not loops:
-    raise SystemExit("no cameras reachable — check the camera LAN (en7)")
+    print("no cameras reachable yet — check the camera LAN (en7); serving anyway, "
+          "the health monitor will arm them as they answer", flush=True)
 
 for _i, _h in enumerate(HOSTS, 1):     # buttons resolve even while a camera is offline
     ID_TO_HOST[cid(_h)] = _h
