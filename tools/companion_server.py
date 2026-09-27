@@ -96,22 +96,22 @@ from ptztrack.ui.preview import draw_overlay
 # Ordered by the operator's CAMERA NUMBER, not by IP — the numbering follows how the
 # cameras are physically laid out in the room, which is the only order that matters at the
 # desk. Keeping HOSTS in this order means the positional ids fall out for free:
-# ID_TO_HOST["1"] is Cam 1, ["7"] is Cam 7 (see the enumerate() below), and the dashboard
+# ID_TO_HOST["1"] is Cam 1, ["2"] is Cam 2 (see the enumerate() below), and the dashboard
 # renders the tiles left-to-right in the same order the operator counts them.
-#          Cam 1   Cam 2   Cam 3   Cam 4   Cam 5   Cam 6   Cam 7   Cam 8
-#           .14     .22     .12     .13     .11     .15     .16     .10
-# Cam 7 was moved .10 -> .16 to free .10, which turned out to be where the eighth camera
-# had been hiding all along (it lost every ARP race to Cam 7). Its stored home was
-# re-keyed .10 -> .16 in camera_homes.json at the same time so the framing followed the
-# camera rather than the address.
-HOSTS = ["192.168.0.14", "192.168.0.22", "192.168.0.12", "192.168.0.13",
-         "192.168.0.11", "192.168.0.15", "192.168.0.16", "192.168.0.10"]
+#          Cam 1   Cam 2
+#           .10     .11
+# TWO-CAMERA SHOW (2026-09-27): the rig is two AW-UE160KPJ — .10 = serial G4TBA0070,
+# .11 = serial D3TBA0020 (shipped on .15, moved to .11). These are NOT the cameras from the
+# eight-camera rig, so the homes/shots those two addresses used to carry were cleared
+# rather than inherited — stale coordinates from a different body in a different position
+# would have aimed the new cameras at nothing. See camera_homes.json.bak.
+HOSTS = ["192.168.0.10", "192.168.0.11"]
 
 # Display name per camera, keyed by last octet. The octet stays the identity everywhere
 # that matters mechanically (URLs, stored homes/shots/limits, Companion variables) so a
 # rename is purely cosmetic and never re-keys a stored shot.
 CAM_LABELS = {cid_: str(n) for n, cid_ in
-              enumerate(["14", "22", "12", "13", "11", "15", "16", "10"], 1)}
+              enumerate(["10", "11"], 1)}
 PORT = 8765
 LOOP_HZ = 15.0
 COMPANION_URL = "http://localhost:8000"
@@ -143,6 +143,14 @@ cam_state: dict = {}      # host -> idle|tracking|manual|homing|offline
 cam_lock: dict = {}
 loops: dict = {}          # only cameras that are currently armed
 home: dict = {}           # host -> (pan, tilt, zoom)
+# Bumped to DISOWN an in-flight homing move. A homing move runs in its own thread for up
+# to ~25s, and for that whole time every deck press used to be swallowed: TRACK, CLAIM and
+# STOP all early-returned on state == "homing", so the camera went deaf right after a stop.
+# A press now bumps this counter; the homing thread sees its token is stale, stops driving
+# and returns WITHOUT touching cam_state — so it can no longer stamp "idle" over the state
+# the press just set. A counter rather than a flag: a second homing move may start while
+# the first is still unwinding, and the first must not cancel the second.
+home_gen: dict = {}       # host -> int, the token the live homing move holds
 limits: dict = {}         # host -> DEFAULT_LIMITS-shaped dict
 last_result: dict = {}
 auto_manual: dict = {}
@@ -505,6 +513,9 @@ def _teardown(h: str) -> None:
         except Exception:
             pass
     last_result[h] = None
+    # Same reason as the presses: a homing thread still unwinding must not finish and stamp
+    # "idle" over "offline", which would show a camera that is gone as available to take.
+    home_gen[h] = home_gen.get(h, 0) + 1
     set_state(h, "offline")
 
 
@@ -647,12 +658,24 @@ for _h in HOSTS:
 
 
 # ---------------------------------------------------------------- actions
-def _home_one(h: str) -> None:
+def _home_one(h: str, gen: int) -> None:
+    """Drive the head back to its home shot, unless the operator interrupts.
+
+    ``gen`` is this move's token. Any press that takes the camera bumps ``home_gen[h]``,
+    which makes every check below fail and unwinds this thread promptly. On cancellation we
+    still send one stop: the head is mid-move at >=0.30 drive and whoever cancelled may be
+    a beat away from its first command, and a 66ms hiccup in tracking is a far better
+    outcome than a head that keeps moving because nobody owns it yet.
+    """
     lp = loops.get(h)
     if lp is None:
         return
     cam = lp.camera
     tp, tt, tz = home[h]
+
+    def cancelled() -> bool:
+        return home_gen.get(h) != gen
+
     if tz is not None:
         try:
             cam.recall_zoom(tz)          # absolute — restores the shot's focal length
@@ -664,20 +687,36 @@ def _home_one(h: str) -> None:
         return 0.0 if abs(e) <= TOL else (-1 if e > 0 else 1) * max(0.30, min(0.55, abs(e) * 5))
 
     for _ in range(4):
+        if cancelled():
+            break
         dl = time.monotonic() + 6
         while time.monotonic() < dl:
+            if cancelled():
+                break
             p = cam.query_position()
             if p is None:
                 time.sleep(0.1); continue
             ep, et = p[0] - tp, p[1] - tt
             if abs(ep) <= TOL and abs(et) <= TOL:
                 break
+            # Re-check immediately before driving: the press may have landed while we were
+            # waiting on query_position(), and a drive sent after that is a command the
+            # operator did not ask for.
+            if cancelled():
+                break
             cam.drive(PanTiltZoom(spd(ep), spd(et), 0.0)); time.sleep(0.1)
-        cam.stop(); time.sleep(0.3)
+        cam.stop()
+        if cancelled():
+            break
+        time.sleep(0.3)
         p = cam.query_position()
         if p and abs(p[0]-tp) <= TOL and abs(p[1]-tt) <= TOL:
             break
     cam.stop()
+    if cancelled():
+        # Whoever cancelled owns cam_state now — do not overwrite it with "idle".
+        print(f"cam {cid(h)} homing interrupted — operator took the camera", flush=True)
+        return
     set_state(h, "idle")
     print(f"cam {cid(h)} homed -> idle", flush=True)
 
@@ -697,8 +736,12 @@ def start_cam(h: str) -> str:
     if h not in loops:
         return "offline"
     with cam_lock[h]:
-        if cam_state[h] != "idle":
+        # "homing" is accepted, not rejected: pressing TRACK during the return move is the
+        # operator saying "never mind, follow again", and making them wait ~25s for a move
+        # they no longer want is what made the button look broken.
+        if cam_state[h] not in ("idle", "homing"):
             return cam_state[h]
+        home_gen[h] = home_gen.get(h, 0) + 1      # disown any in-flight homing move
         _reset_loop(h)
         auto_manual[h] = False
         set_state(h, "tracking")
@@ -713,10 +756,11 @@ def stop_cam(h: str) -> str:
         if cam_state[h] not in ("tracking", "manual"):
             return cam_state[h]
         set_state(h, "homing")
+        gen = home_gen[h] = home_gen.get(h, 0) + 1
     auto_cam(h)                                   # drop any operator lock
     time.sleep(0.2)
     loops[h].camera.stop()
-    threading.Thread(target=_home_one, args=(h,), daemon=True).start()
+    threading.Thread(target=_home_one, args=(h, gen), daemon=True).start()
     print(f"cam {cid(h)} -> homing", flush=True)
     return "homing"
 
@@ -739,7 +783,9 @@ def take_cam(h: str) -> str:
             print(f"cam {cid(h)} -> tracking (returned from operator)", flush=True)
             return "tracking"
         if cam_state[h] == "homing":
-            return cam_state[h]
+            # CLAIM during the return move is the operator reaching for the head — the
+            # one moment they must never be told to wait. Cancel the move and hand it over.
+            home_gen[h] = home_gen.get(h, 0) + 1
         set_state(h, "manual")
     time.sleep(0.2)
     loops[h].camera.stop()          # halt OUR motion, then stay silent
@@ -1172,12 +1218,17 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
       display:flex;flex-direction:column;overflow:hidden}
  h1{font-size:13px;margin:0;padding:5px 10px;font-weight:600;flex:0 0 auto}
  h1 span{color:#777;font-weight:400}
- /* Fixed 4-across multiview that FILLS the window. The grid takes all height the header
-    leaves (flex:1 + min-height:0, which is what actually lets a grid shrink inside a flex
-    column) and splits it equally between rows, so tiles grow with the window instead of
-    sitting at a fixed 420px. Seven cameras land as 4 + 3; it becomes a true 4x4 at 16. */
+ /* Multiview that FILLS the window. The grid takes all height the header leaves
+    (flex:1 + min-height:0, which is what actually lets a grid shrink inside a flex column)
+    and splits it equally between rows, so tiles grow with the window instead of sitting at
+    a fixed 420px. Seven cameras land as 4 + 3; it becomes a true 4x4 at 16.
+    The column count is capped at four but drops to the camera count below that, which is
+    what makes a two-camera show usable: at a fixed four columns two tiles were squeezed
+    into a quarter of the width each and object-fit:contain shrank the frame to match,
+    wasting half the window on empty cells. The token below is substituted when the page
+    is served, alongside the camera-id and label tokens. */
  .grid{flex:1 1 auto;min-height:0;display:grid;
-       grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr;
+       grid-template-columns:repeat(GRIDCOLS,1fr);grid-auto-rows:1fr;
        gap:5px;padding:0 5px 5px}
  .tile{background:#000;border:1px solid #333;border-radius:6px;overflow:hidden;
        display:flex;flex-direction:column;min-height:0}
@@ -1370,7 +1421,9 @@ class Handler(BaseHTTPRequestHandler):
         if cmd in ("", "dashboard"):
             ids = json.dumps([cid(h) for h in HOSTS])
             labels = json.dumps({cid(h): CAM_LABELS.get(cid(h), cid(h)) for h in HOSTS})
-            return self._ok(DASH_HTML.replace("CAMS", ids).replace("LABELS", labels),
+            cols = str(min(len(HOSTS), 4) or 1)
+            return self._ok(DASH_HTML.replace("GRIDCOLS", cols)
+                                     .replace("CAMS", ids).replace("LABELS", labels),
                             "text/html; charset=utf-8")
 
         if cmd == "preview":

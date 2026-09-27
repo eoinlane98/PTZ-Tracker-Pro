@@ -30,14 +30,13 @@ OUT = "ptz_buttons.companionconfig"
 # Cameras, in the order they sit on the deck. The labels are the operator's, not the IPs —
 # the numbering follows the physical layout in the room. Getting this wrong puts the right
 # button on the wrong camera, so it must stay in step with HOSTS in companion_server.py.
-CAMS = [("Cam 1", "14"), ("Cam 2", "22"), ("Cam 3", "12"), ("Cam 4", "13"),
-        ("Cam 5", "11"), ("Cam 6", "15"), ("Cam 7", "16"), ("Cam 8", "10")]
+CAMS = [("Cam 1", "10"), ("Cam 2", "11")]
 
 PTZ_PAGE = "12"
 SHOT_PAGE = "13"
-# Eight cameras use every column of the live page, so the per-camera MODE row and the
-# third stored shot moved here rather than being dropped. Both are setup actions; the
-# live page keeps only what gets pressed mid-show.
+# Held over from the eight-camera rig, where this page had to carry the per-camera MODE
+# row and the third stored shot because pages 12 and 13 were full. Two cameras leave room
+# for both where they belong, so this page is now written EMPTY — see page 14 below.
 GLOBAL_PAGE = "14"
 
 # Button colour per reported camera state, so the deck reads at a glance under show lighting.
@@ -186,75 +185,91 @@ def main() -> int:
     grid_size = p12.get("gridSize", {"minColumn": 0, "maxColumn": 7,
                                      "minRow": 0, "maxRow": 3})
 
-    # One camera per COLUMN across the full width. At eight cameras that consumes every
-    # column, which is why the per-camera MODE row moved off the live page — see below.
-    # Beyond that the grid simply has no room, and Companion silently drops an off-grid
-    # button rather than erroring, so refuse here instead of shipping a short deck.
+    # Each camera gets a full COLUMN of the four controls that get pressed mid-show, and
+    # the ALL buttons get a block of their own to the right. That needs one column per
+    # camera, a blank spacer, two for the globals and one for nav, so it tops out at
+    # cols - 4 cameras. Companion silently DROPS an off-grid button rather than erroring,
+    # so refuse here instead of shipping a deck that is quietly short a camera; past this
+    # count the old one-row-per-function split across three pages is the layout that fits.
     cols = grid_size["maxColumn"] - grid_size["minColumn"] + 1
-    if len(CAMS) > cols:
-        print(f"{len(CAMS)} cameras will not fit: the grid is {cols} columns wide and the "
-              f"layout is one camera per column. This needs a layout decision, not a guess.")
+    max_cams = cols - 4
+    if len(CAMS) > max_cams:
+        print(f"{len(CAMS)} cameras will not fit this layout: a {cols}-column grid leaves "
+              f"room for {max_cams} (a column each, plus a spacer, the ALL block and nav). "
+              f"This needs a layout decision, not a guess.")
         return 1
 
-    # ---- page 12 (LIVE): every camera reachable without a page flip ----------------
-    # Eight cameras use all eight columns, so the per-camera MODE button had to leave this
-    # page. It went to page 14 rather than being dropped: changing a framing profile is a
-    # setup action, while TRACK / SET HOME / CLAIM are things you hit mid-show. The bottom
-    # row is the ALL buttons, which used to live in columns 6-7 before the rig grew.
-    p12["name"] = "PTZ Track"
+    # ---- page 12 (LIVE): one column per camera, nothing destructive on it -----------
+    # A column per camera reads the way the operator counts them, and at two cameras all
+    # four mid-show controls fit in that column: TRACK, CLAIM, recall a stored SHOT, and
+    # the framing MODE. SHOT and MODE were only ever on pages 13 and 14 because eight
+    # cameras left no room — recalling a shot mid-show should not cost a page flip.
+    # What deliberately did NOT come back here is SET HOME and the SET SHOT buttons: they
+    # overwrite a framing that was dialled in by hand, so they stay on the setup page.
+    p12["name"] = "PTZ Live"
     grid = {"0": {}, "1": {}, "2": {}, "3": {}}
     for col, (label, i) in enumerate(CAMS):
         grid["0"][str(col)] = button(
             f"{label}\\nTRACK", http_id, [f"{SERVER}/toggle/{i}"],
             [when(f"cam{i}", st, c) for st, c in STATE_COLORS.items()])
         grid["1"][str(col)] = button(
-            f"{label}\\nSET HOME", http_id, [f"{SERVER}/sethome/{i}"], bg=0x3A3A3A)
-        grid["2"][str(col)] = button(
             f"{label}\\nCLAIM", http_id, [f"{SERVER}/take/{i}"], bg=AMBER)
-    grid["3"]["0"] = button("TRACK\\nALL", http_id, [f"{SERVER}/start"], bg=GREEN)
-    grid["3"]["1"] = button("STOP\\nALL", http_id, [f"{SERVER}/stop"], bg=RED)
-    grid["3"]["2"] = button("AUTO\\nALL", http_id, [f"{SERVER}/auto"])
-    # Hand every camera to the RP150 at once, with no homing move. The panic button.
-    grid["3"]["3"] = button("CLAIM\\nALL", http_id, [f"{SERVER}/take"], bg=AMBER)
-    grid["3"]["4"] = button("MODE\\nALL", http_id, [f"{SERVER}/mode/all"])
-    # Learn Framing reads whatever the camera is SHOWING, so a TRACKING camera teaches it
-    # its own output and the framing ratchets looser on every press. It stays on the live
-    # page because it is used between speakers, but TAKE the camera before pressing it.
-    grid["3"]["5"] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing"],
-                            bg=0x2C3E50)
-    grid["3"]["7"] = {"type": "pageup"}          # -> page 13
-    p12["controls"] = grid
-    p12["gridSize"] = grid_size
-
-    # ---- page 13: recall a stored shot, and store WIDE/MED ---------------------------
-    shots = {"0": {}, "1": {}, "2": {}, "3": {}}
-    for col, (label, i) in enumerate(CAMS):
-        shots["0"][str(col)] = button(
+        grid["2"][str(col)] = button(
             f"{label}\\nSHOT\\n$(internal:custom_cam{i}_shot)", http_id,
             [f"{SERVER}/shot/{i}"],
             [when(f"cam{i}_shot", n, c) for n, c in
              (("WIDE", 0x1F3A93), ("MED", 0x145A32), ("TIGHT", 0x6C3483))])
+        grid["3"][str(col)] = button(
+            f"{label}\\n$(internal:custom_cam{i}_mode)", http_id, [f"{SERVER}/mode/{i}"],
+            [when(f"cam{i}_mode", m, c) for m, c in MODE_COLORS.items()])
+
+    # The ALL block sits one blank column clear of the camera strip, so a fumbled press
+    # next to a camera button lands on dead grid instead of on every camera at once.
+    g0, g1 = str(len(CAMS) + 1), str(len(CAMS) + 2)
+    grid["0"][g0] = button("TRACK\\nALL", http_id, [f"{SERVER}/start"], bg=GREEN)
+    grid["0"][g1] = button("STOP\\nALL", http_id, [f"{SERVER}/stop"], bg=RED)
+    # Hand every camera to the RP150 at once, with no homing move. The panic button.
+    grid["1"][g0] = button("CLAIM\\nALL", http_id, [f"{SERVER}/take"], bg=AMBER)
+    grid["1"][g1] = button("AUTO\\nALL", http_id, [f"{SERVER}/auto"])
+    grid["2"][g0] = button("MODE\\nALL", http_id, [f"{SERVER}/mode/all"])
+    # Learn Framing reads whatever the camera is SHOWING, so a TRACKING camera teaches it
+    # its own output and the framing ratchets looser on every press. It stays on the live
+    # page because it is used between speakers, but CLAIM the camera before pressing it.
+    grid["2"][g1] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing"],
+                           bg=0x2C3E50)
+    grid["3"][str(cols - 1)] = {"type": "pageup"}          # -> setup page
+    p12["controls"] = grid
+    p12["gridSize"] = grid_size
+
+    # ---- page 13 (SETUP): every button that OVERWRITES a stored framing -------------
+    # These stay one page flip away from the live page on purpose. SET HOME and the SET
+    # SHOT buttons replace a shot the operator framed by hand, and there is no undo, so a
+    # stray press mid-show costs a shot. Two cameras left plenty of room on page 12 — the
+    # room is not the reason these are here.
+    shots = {"0": {}, "1": {}, "2": {}, "3": {}}
+    for col, (label, i) in enumerate(CAMS):
+        shots["0"][str(col)] = button(f"SET {label}\\nHOME", http_id,
+                                      [f"{SERVER}/sethome/{i}"], bg=0x3A3A3A)
         shots["1"][str(col)] = button(f"SET {label}\\nWIDE", http_id,
                                       [f"{SERVER}/setshot/{i}/1"], bg=0x3A3A3A)
         shots["2"][str(col)] = button(f"SET {label}\\nMED", http_id,
                                       [f"{SERVER}/setshot/{i}/2"], bg=0x3A3A3A)
-    shots["3"]["0"] = {"type": "pagedown"}       # <- page 12
-    shots["3"]["7"] = {"type": "pageup"}         # -> page 14
+        shots["3"][str(col)] = button(f"SET {label}\\nTIGHT", http_id,
+                                      [f"{SERVER}/setshot/{i}/3"], bg=0x3A3A3A)
+    # Same corner as the live page's page-up, so the flip back is in the same place.
+    shots["3"][str(cols - 1)] = {"type": "pagedown"}       # <- live page
     cfg["pages"][SHOT_PAGE] = {
-        "name": "PTZ Shots", "controls": shots, "gridSize": grid_size,
+        "name": "PTZ Setup", "controls": shots, "gridSize": grid_size,
     }
 
-    # ---- page 14: the per-camera MODE row, plus the third stored shot ----------------
+    # ---- page 14: written EMPTY at this camera count --------------------------------
+    # MODE and the third stored shot lived here only because eight cameras filled pages 12
+    # and 13; both now sit where they belong. The page is blanked rather than left alone:
+    # leaving it would strand a grid of buttons aimed at six cameras that are not in the
+    # rig any more, every one of them lit offline red and none of them doing anything.
     extra = {"0": {}, "1": {}, "2": {}, "3": {}}
-    for col, (label, i) in enumerate(CAMS):
-        extra["0"][str(col)] = button(
-            f"{label}\\n$(internal:custom_cam{i}_mode)", http_id, [f"{SERVER}/mode/{i}"],
-            [when(f"cam{i}_mode", m, c) for m, c in MODE_COLORS.items()])
-        extra["1"][str(col)] = button(f"SET {label}\\nTIGHT", http_id,
-                                      [f"{SERVER}/setshot/{i}/3"], bg=0x3A3A3A)
-    extra["3"]["0"] = {"type": "pagedown"}       # <- page 13
     cfg["pages"][GLOBAL_PAGE] = {
-        "name": "PTZ Modes", "controls": extra, "gridSize": grid_size,
+        "name": "PTZ Spare", "controls": extra, "gridSize": grid_size,
     }
 
     # ---- verify we touched nothing but our own pages --------------------------------
