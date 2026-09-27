@@ -22,7 +22,7 @@ from .filter import AlphaBetaTracker
 from .limits import ramp_axis, soft_limit
 from . import framing, reid
 from .floor import FloorCal, filter_on_floor
-from .select import filter_candidates, keep_lock, pick_target
+from .select import StickyGroup, filter_candidates, keep_lock, pick_target
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -127,6 +127,8 @@ class TrackingLoop:
         self._detect_period = 1.0 / detect_hz if detect_hz > 0 else 0.0
 
         self.filter = AlphaBetaTracker(filter_alpha, filter_beta)
+        # Group mode keeps its membership between detections — see StickyGroup.
+        self._group = StickyGroup()
         self._locked: Box | None = None
         self._last_seen: float | None = None
         self._last_detect_t: float | None = None
@@ -156,6 +158,7 @@ class TrackingLoop:
         self._locked = None
         self._lock_desc = None
         self.lock_score = 0.0
+        self._group.reset()
 
     def _select(self, boxes: list[Box], fw: int, fh: int, frame=None) -> Box | None:
         if self.target_mode == "locked" and frame is not None:
@@ -193,6 +196,9 @@ class TrackingLoop:
             cont = keep_lock(self._locked, boxes)
             if cont is not None:
                 return cont
+        if self.target_mode == "group":
+            return self._group.update(boxes, fw, self.group_max_gap,
+                                      self.group_min_rel_size)
         return pick_target(boxes, fw, fh, mode=self.target_mode,
                            aim_x=self.aim_x, aim_y=self.aim_y,
                            group_max_gap=self.group_max_gap,
@@ -202,6 +208,7 @@ class TrackingLoop:
         self.controller.reset()
         self.filter.reset()
         self._locked = None
+        self._group.reset()
 
     def _poll_real(self, now: float) -> None:
         """Refresh the cached real pan/tilt/zoom, at most once per poll interval.
@@ -373,6 +380,7 @@ class TrackingLoop:
         cmd = self.controller.coast_to_stop()
         self.filter.reset()
         self._locked = None
+        self._group.reset()
         cmd = self._drive(cmd, dt)
         return StepResult(target=None, command=cmd, found=False, frame=frame,
                           aim=(self.aim_x, self.aim_y), detected=detected is not None,

@@ -55,3 +55,63 @@ def test_iou_and_keep_lock():
     assert iou(a, disjoint) == 0.0
     assert keep_lock(a, [disjoint, overlap]) is overlap
     assert keep_lock(a, [disjoint]) is None   # nothing continues the lock
+
+
+# ---- sticky group: stay locked on the same people ---------------------------------
+from ptztrack.track.select import StickyGroup  # noqa: E402
+
+W = 640
+
+
+def _person(cx, h, top=40):
+    return Box(cx - 30, top, 60, h)
+
+
+def test_group_membership_survives_box_height_flicker():
+    """Seated legs flick in and out of view; the stateless rule re-anchors on each flicker."""
+    g = StickyGroup(confirm=3, drop=3)
+    a, b = _person(150, 200), _person(450, 200)
+    first = g.update([a, b], W)
+    for h_a, h_b in ((200, 90), (95, 200), (200, 200), (80, 200)):
+        box = g.update([_person(150, h_a), _person(450, h_b)], W)
+        assert len(g.members) == 2
+        assert abs(box.cx - first.cx) < 5    # still framing both of them
+
+
+def test_newcomer_joins_only_after_being_seen_consistently():
+    g = StickyGroup(confirm=3, drop=3)
+    a, new = _person(150, 200), _person(300, 200)
+    g.update([a], W)
+    assert len(g.members) == 1
+    g.update([a, new], W)
+    g.update([a, new], W)
+    assert len(g.members) == 1               # two sightings: not yet
+    g.update([a, new], W)
+    assert len(g.members) == 2               # third: joins
+
+
+def test_someone_passing_through_never_joins():
+    g = StickyGroup(confirm=4, drop=3)
+    a = _person(150, 200)
+    g.update([a], W)
+    for x in (250, 330, 410):                # walks across, different box each time
+        g.update([a, _person(x, 200)], W)
+    g.update([a], W)
+    assert len(g.members) == 1
+
+
+def test_a_missed_detection_coasts_instead_of_reframing():
+    g = StickyGroup(confirm=3, drop=3)
+    a, b = _person(150, 200), _person(450, 200)
+    full = g.update([a, b], W)
+    held = g.update([a], W)                  # b missed for one frame
+    assert abs(held.w - full.w) < 1e-6
+
+
+def test_member_gone_for_good_is_dropped():
+    g = StickyGroup(confirm=3, drop=3)
+    a, b = _person(150, 200), _person(450, 200)
+    g.update([a, b], W)
+    for _ in range(3):
+        g.update([a], W)
+    assert len(g.members) == 1
