@@ -153,6 +153,10 @@ cam_state: dict = {}      # host -> idle|tracking|manual|homing|offline
 cam_lock: dict = {}
 loops: dict = {}          # only cameras that are currently armed
 home: dict = {}           # host -> (pan, tilt, zoom)
+# host -> epoch seconds the operator last pressed SET HOME. A camera with no entry is on
+# the fallback home _arm() gives it (wherever it was pointing at startup) — nobody chose
+# that, so it is shown as NOT SET and never written to camera_homes.json.
+home_set_at: dict = {}
 # Bumped to DISOWN an in-flight homing move. A homing move runs in its own thread for up
 # to ~25s, and for that whole time every deck press used to be swallowed: TRACK, CLAIM and
 # STOP all early-returned on state == "homing", so the camera went deaf right after a stop.
@@ -210,17 +214,64 @@ def _load_json(path: str) -> dict:
 
 def load_homes() -> dict:
     out = {}
-    for k, v in _load_json(HOMES_FILE).items():
+    try:
+        mtime = os.path.getmtime(HOMES_FILE)
+    except OSError:
+        mtime = None
+    data = _load_json(HOMES_FILE)
+    migrate = False
+    for k, v in data.items():
         out[k] = (v[0], v[1], v[2] if len(v) > 2 else None)
+        # [pan, tilt, zoom, set_at]. Homes saved before the time was recorded fall back to
+        # the file's mtime: the last time ANY home was saved, so never earlier than the
+        # real one — close enough to show that a home exists and roughly when.
+        if len(v) > 3:
+            home_set_at[k] = v[3]
+        else:
+            home_set_at[k] = mtime
+            migrate = True
+    if migrate:
+        # Write the fallback times in NOW. An mtime is gone the moment the file is copied
+        # or touched, and the next save would otherwise stamp the old homes with its own.
+        try:
+            with open(HOMES_FILE, "w") as f:
+                json.dump({k: [*out[k], home_set_at[k]] for k in out}, f, indent=2)
+        except Exception as e:
+            print(f"could not record home times: {e}", flush=True)
     return out
 
 
 def save_homes() -> None:
+    # Only homes the operator actually set. home[] also holds the fallback a camera gets
+    # at arm time; saving that made a camera nobody had homed come back looking homed.
     try:
         with open(HOMES_FILE, "w") as f:
-            json.dump({k: list(v) for k, v in home.items()}, f, indent=2)
+            json.dump({k: [*home[k], home_set_at[k]] for k in home if k in home_set_at},
+                      f, indent=2)
     except Exception as e:
         print(f"could not save homes: {e}", flush=True)
+
+
+def home_label(h: str) -> str:
+    ts = home_set_at.get(h)
+    return time.strftime("%H:%M", time.localtime(ts)) if ts else "NOT SET"
+
+
+def push_home_var(h: str, flash: bool = False) -> None:
+    """Show on the SET HOME button when this camera's home was set.
+
+    ``flash`` shows SAVED for two seconds first: the button is otherwise static, and a
+    press that visibly does nothing is exactly what makes an operator press it again.
+    """
+    name = f"cam{cid(h)}_home"
+
+    def run() -> None:
+        if flash:
+            set_var(name, "SAVED")
+            time.sleep(2.0)
+        set_var(name, home_label(h))
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def load_floor_cals() -> dict:
@@ -1060,7 +1111,9 @@ def sethome_cam(h: str) -> str:
         return "error"
     zoom = cam.query_zoom()
     home[h] = (pos[0], pos[1], zoom)
+    home_set_at[h] = time.time()
     save_homes()
+    push_home_var(h, flash=True)
     apply_limits(h)                 # limits are relative to home, so they move with it
     z = f"{zoom:.3f}" if zoom is not None else "n/a"
     print(f"cam {cid(h)} home set -> pan={pos[0]:.3f} tilt={pos[1]:.3f} zoom={z}", flush=True)
@@ -1259,6 +1312,7 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
     makes "cam 3 is offline" impossible to act on. */
  .ip{font-size:11px;color:#777;margin-left:-4px}
  .badge{font-size:11px;padding:2px 8px;border-radius:99px;text-transform:uppercase;letter-spacing:.04em}
+ .home{font-size:11px;color:#8c8}.home.unset{color:#e0a030}
  .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
  .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
  .locked{background:#7d3fbf;color:#fff}.offline{background:#8a1f1f;color:#fff}
@@ -1294,6 +1348,7 @@ for (const c of cams) {
      <div class=bar>
        <span class=name>CAM ${labels[c] || c}</span><span class=ip>.${c}</span>
        <span class="badge idle" id="s${c}">idle</span>
+       <span class=home id="h${c}" title="saved home (pan / tilt / zoom)">home …</span>
        <span class=sp></span>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
        <button onclick="fetch('/shot/${c}')" title="cycle WIDE -> MED -> TIGHT">Shot ▸</button>
@@ -1355,6 +1410,24 @@ async function poll(){
       const [id, st] = line.split(':');
       const el = document.getElementById('s'+id);
       if (el) { el.textContent = st; el.className = 'badge ' + st; }
+    }
+    // Saved home per camera. NOT SET means the camera is on the position it happened to
+    // have at startup — STOP will return there, and the travel limits hang off it.
+    const hm = await (await fetch('/homes')).json();
+    for (const [id, v] of Object.entries(hm)) {
+      const el = document.getElementById('h'+id);
+      if (!el) continue;
+      if (v.set) {
+        el.textContent = 'HOME ' + v.label;
+        el.className = 'home';
+        el.title = `home set ${new Date(v.set*1000).toLocaleTimeString()} — pan `
+                 + `${v.pan.toFixed(3)} tilt ${v.tilt.toFixed(3)} zoom `
+                 + (v.zoom == null ? 'n/a' : v.zoom.toFixed(2));
+      } else {
+        el.textContent = 'HOME NOT SET';
+        el.className = 'home unset';
+        el.title = 'no home saved — STOP returns to where this camera was at startup';
+      }
     }
     const m = await (await fetch('/modes')).text();
     for (const line of m.trim().split('\\n')) {
@@ -1445,6 +1518,15 @@ class Handler(BaseHTTPRequestHandler):
             h = ID_TO_HOST.get(arg or "")
             return self._mjpeg(h) if h else self._not_found()
 
+        if cmd == "homes":
+            out = {}
+            for h in HOSTS:
+                p = home.get(h)
+                out[cid(h)] = {"set": home_set_at.get(h), "label": home_label(h),
+                               "pan": p[0] if p else None, "tilt": p[1] if p else None,
+                               "zoom": p[2] if p else None}
+            return self._ok(json.dumps(out), "application/json")
+
         if cmd == "modes":
             return self._ok("\n".join(f"{cid(h)}:{cam_mode.get(h, DEFAULT_PROFILE)}"
                                        for h in HOSTS))
@@ -1519,6 +1601,7 @@ if __name__ == "__main__":
     for _h in HOSTS:
         notify_companion(_h, public_state(_h))
         push_shot_vars(_h)
+        push_home_var(_h)
     print(f"READY — control on :{PORT}   dashboard: http://localhost:{PORT}/dashboard",
           flush=True)
     print("  per-cam: /toggle /take /sethome /follow?x=&y= /auto   (id = octet or 1-5)",

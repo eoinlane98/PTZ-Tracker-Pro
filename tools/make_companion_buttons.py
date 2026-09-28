@@ -152,7 +152,8 @@ def main() -> int:
         for name, desc in ((f"cam{i}", f"{label} tracking state"),
                            (f"cam{i}_mode", f"{label} framing profile"),
                            (f"cam{i}_shot", f"{label} current stored shot"),
-                           (f"cam{i}_shotnum", f"{label} current shot number")):
+                           (f"cam{i}_shotnum", f"{label} current shot number"),
+                           (f"cam{i}_home", f"{label} when home was last set")):
             if name not in cv:
                 order += 1
                 cv[name] = {"description": desc, "defaultValue": "",
@@ -248,8 +249,11 @@ def main() -> int:
     # room is not the reason these are here.
     shots = {"0": {}, "1": {}, "2": {}, "3": {}}
     for col, (label, i) in enumerate(CAMS):
-        shots["0"][str(col)] = button(f"SET {label}\\nHOME", http_id,
-                                      [f"{SERVER}/sethome/{i}"], bg=0x3A3A3A)
+        # Shows when the home was last set (or NOT SET), and SAVED for two seconds after a
+        # press — otherwise the button gives no sign it did anything.
+        shots["0"][str(col)] = button(
+            f"SET {label}\\nHOME\\n$(internal:custom_cam{i}_home)", http_id,
+            [f"{SERVER}/sethome/{i}"], bg=0x3A3A3A)
         shots["1"][str(col)] = button(f"SET {label}\\nWIDE", http_id,
                                       [f"{SERVER}/setshot/{i}/1"], bg=0x3A3A3A)
         shots["2"][str(col)] = button(f"SET {label}\\nMED", http_id,
