@@ -10,10 +10,12 @@ connection loses at most the open segment's tail, never the session) and every c
 reconnects on its own. Stops by itself when free disk falls under MIN_FREE_GB.
 
     .venv312/bin/python tools/record_stage.py            # Ctrl-C to stop
+    .venv312/bin/python tools/record_stage.py 192.168.0.10 --minutes 10
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
 import os
 import shutil
@@ -120,6 +122,15 @@ def log_positions() -> None:
 
 
 def main() -> int:
+    global HOSTS
+    ap = argparse.ArgumentParser()
+    ap.add_argument("hosts", nargs="*", help="cameras to record (default: all)")
+    ap.add_argument("--minutes", type=float, help="stop by itself after this long")
+    args = ap.parse_args()
+    if args.hosts:
+        HOSTS = args.hosts
+    if args.minutes:
+        threading.Timer(args.minutes * 60, stop.set).start()
     os.makedirs(OUT_DIR, exist_ok=True)
     print(f"recording {len(HOSTS)} cameras to {os.path.abspath(OUT_DIR)} "
           f"({free_gb():.0f} GB free)", flush=True)
