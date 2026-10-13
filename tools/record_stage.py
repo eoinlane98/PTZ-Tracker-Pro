@@ -122,15 +122,19 @@ def log_positions() -> None:
 
 
 def main() -> int:
-    global HOSTS
+    global HOSTS, POS_HZ
     ap = argparse.ArgumentParser()
     ap.add_argument("hosts", nargs="*", help="cameras to record (default: all)")
     ap.add_argument("--minutes", type=float, help="stop by itself after this long")
+    ap.add_argument("--pos-hz", type=float, default=POS_HZ,
+                    help="position polls per second per camera; keep low while tracking, "
+                         "since every poll competes with the tracker for the head")
     args = ap.parse_args()
     if args.hosts:
         HOSTS = args.hosts
     if args.minutes:
         threading.Timer(args.minutes * 60, stop.set).start()
+    POS_HZ = args.pos_hz
     os.makedirs(OUT_DIR, exist_ok=True)
     print(f"recording {len(HOSTS)} cameras to {os.path.abspath(OUT_DIR)} "
           f"({free_gb():.0f} GB free)", flush=True)
