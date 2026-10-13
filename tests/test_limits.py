@@ -76,3 +76,43 @@ def test_camera_holds_at_soft_limit():
     # subject pulls the camera right, but the soft limit holds it at +0.5
     assert cam.pan <= 0.5 + 0.02
     assert cam.pan > 0.4          # it did travel to the limit, not stop early
+
+
+def test_reversed_axis_ramps_on_the_way_out():
+    # A desktop UE150: a positive drive makes the reported position FALL. Heading for the
+    # low bound means a POSITIVE drive, and that is what must be slowed, then stopped.
+    from ptztrack.track.limits import soft_limit
+    from ptztrack.models import PanTiltZoom
+    lims = (-0.5, 0.5)
+    near_lo = soft_limit(PanTiltZoom(0.8, 0.0), -0.45, 0.0, lims, (-1, 1), 0.15, pan_dir=-1)
+    assert 0.0 < near_lo.pan < 0.8                       # eased into the bound
+    past_lo = soft_limit(PanTiltZoom(0.8, 0.0), -0.6, 0.0, lims, (-1, 1), 0.15, pan_dir=-1)
+    assert past_lo.pan == 0.0                            # cannot go further out
+    back_in = soft_limit(PanTiltZoom(-0.8, 0.0), -0.6, 0.0, lims, (-1, 1), 0.15, pan_dir=-1)
+    assert back_in.pan == -0.8                           # can always come back
+
+
+def test_reversed_tilt_independent_of_pan():
+    from ptztrack.track.limits import soft_limit
+    from ptztrack.models import PanTiltZoom
+    out = soft_limit(PanTiltZoom(0.0, 0.8), 0.0, -0.6, (-1, 1), (-0.5, 0.5), 0.15,
+                     pan_dir=1, tilt_dir=-1)
+    assert out.tilt == 0.0
+    out = soft_limit(PanTiltZoom(0.0, -0.8), 0.0, -0.6, (-1, 1), (-0.5, 0.5), 0.15,
+                     pan_dir=1, tilt_dir=-1)
+    assert out.tilt == -0.8
+
+
+def test_default_direction_unchanged():
+    from ptztrack.track.limits import soft_limit
+    from ptztrack.models import PanTiltZoom
+    out = soft_limit(PanTiltZoom(0.8, 0.0), 0.6, 0.0, (-0.5, 0.5), (-1, 1), 0.15)
+    assert out.pan == 0.0
+
+
+def test_query_install():
+    from ptztrack.camera import aw
+    c = aw.AWClient(host="cam")
+    for reply, want in [("iNS0", "desktop"), ("iNS1", "hanging"), ("eR1", None)]:
+        c._get = lambda url, r=reply: r
+        assert c.query_install() == want

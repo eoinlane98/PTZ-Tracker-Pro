@@ -154,6 +154,16 @@ RESUME_HITS = 5
 # Soft limits, as a range around each camera's HOME shot. Anchoring to home is what
 # makes them meaningful: "don't wander more than this far from the shot I framed".
 DEFAULT_LIMITS = {"pan_range": 0.30, "tilt_range": 0.20, "zoom": [0.0, 0.85]}
+DEFAULT_LIMIT_MARGIN = 0.15
+
+# Which way each head's REPORTED pan/tilt moves for a positive (right / up) drive, by
+# install position. Measured 2026-10-13 by nudging each UE150: desktop heads report BOTH
+# axes falling; the hanging one reported tilt rising (its pan is locked, so pan was not
+# measured — hanging mode reverses both axes, so it is assumed to match tilt). The soft
+# limits were silently backwards on every desktop camera before this. "pan_dir"/"tilt_dir"
+# in camera_limits.json override it per camera.
+MOUNT_DIRS = {"desktop": (-1.0, -1.0), "hanging": (1.0, 1.0)}
+mount: dict = {}          # host -> "desktop" | "hanging" (read from the head at arm)
 
 ID_TO_HOST: dict = {}
 cam_state: dict = {}      # host -> idle|tracking|manual|homing|offline
@@ -356,9 +366,21 @@ def apply_limits(h: str) -> None:
     lp = loops[h]
     lim = limits.get(h, DEFAULT_LIMITS)
     hp, ht, _ = home[h]
-    lp.pan_limits = (hp - lim["pan_range"], hp + lim["pan_range"])
-    lp.tilt_limits = (ht - lim["tilt_range"], ht + lim["tilt_range"])
+    # Measured stage edges ("pan": [a, b]) win over the generic range around home: a stage
+    # is rarely centred on a camera's home shot, so a symmetric range either clips one
+    # side or lets the other run past its edge.
+    lp.pan_limits = (tuple(lim["pan"]) if lim.get("pan")
+                     else (hp - lim["pan_range"], hp + lim["pan_range"]))
+    lp.tilt_limits = (tuple(lim["tilt"]) if lim.get("tilt")
+                      else (ht - lim["tilt_range"], ht + lim["tilt_range"]))
     lp.zoom_limits = tuple(lim["zoom"])
+    # The ease-in zone before each bound. The 0.15 default was sized for the generic
+    # ±0.30 range; a measured stage is often only ~0.1 wide, and a zone wider than the
+    # stage slows the head EVERYWHERE on it — so measured limits carry their own.
+    lp.limit_margin = lim.get("margin", DEFAULT_LIMIT_MARGIN)
+    d_pan, d_tilt = MOUNT_DIRS.get(mount.get(h), MOUNT_DIRS["desktop"])
+    lp.pan_dir = lim.get("pan_dir", d_pan)
+    lp.tilt_dir = lim.get("tilt_dir", d_tilt)
     lp._limits_active = True
 
 
@@ -480,7 +502,10 @@ def _arm(h: str, quiet: bool = False) -> bool:
         except Exception:
             pass
         return False
+    ins = lp.camera.query_install()
     with _arm_lock:
+        if ins:
+            mount[h] = ins
         home.setdefault(h, saved_homes.get(h) or (pos[0], pos[1], zoom))
         # Re-attached on every arm, so a re-armed camera keeps its floor guard and a
         # freshly calibrated one picks it up without a restart.
@@ -557,10 +582,12 @@ print(f"Arming up to {len(HOSTS)} cameras (YOLO + RTSP)…", flush=True)
 for _h in HOSTS:
     cam_state[_h] = "offline"
     if _arm(_h):
-        lim = limits[_h]
-        print(f"  cam {cid(_h)} ready  home={tuple(round(v,3) for v in home[_h])}  "
-              f"limits: pan ±{lim['pan_range']} tilt ±{lim['tilt_range']} "
-              f"zoom {lim['zoom']}", flush=True)
+        _lp = loops[_h]
+        _r = lambda b: tuple(round(v, 3) for v in b)   # noqa: E731
+        print(f"  cam {cid(_h)} ready  {mount.get(_h, 'mount?')}  "
+              f"home={_r(home[_h])}  limits: pan {_r(_lp.pan_limits)} "
+              f"tilt {_r(_lp.tilt_limits)} zoom {_lp.zoom_limits}  "
+              f"dir pan {_lp.pan_dir:+.0f} tilt {_lp.tilt_dir:+.0f}", flush=True)
     else:
         print(f"  cam {cid(_h)} OFFLINE — health monitor will keep retrying", flush=True)
 

@@ -101,6 +101,10 @@ class TrackingLoop:
         self.pan_limits = pan_limits
         self.tilt_limits = tilt_limits
         self.limit_margin = limit_margin
+        # Which way the REPORTED position moves for a positive drive (see soft_limit).
+        # Only applies to the real position; the integrated fallback is drive-aligned.
+        self.pan_dir = 1.0
+        self.tilt_dir = 1.0
         self.limit_pan_rate = limit_pan_rate
         self.limit_tilt_rate = limit_tilt_rate
         self.zoom_limits = zoom_limits
@@ -252,8 +256,11 @@ class TrackingLoop:
         if self._limits_active:
             now = self.clock()
             pan_pos, tilt_pos = self._limit_position(now, dt, cmd)
+            real = self.read_position is not None and self._real_pt is not None
             cmd = soft_limit(cmd, pan_pos, tilt_pos,
-                             self.pan_limits, self.tilt_limits, self.limit_margin)
+                             self.pan_limits, self.tilt_limits, self.limit_margin,
+                             self.pan_dir if real else 1.0,
+                             self.tilt_dir if real else 1.0)
             if self._real_zoom is not None and self.zoom_limits != (0.0, 1.0):
                 zlo, zhi = self.zoom_limits
                 cmd = PanTiltZoom(cmd.pan, cmd.tilt,

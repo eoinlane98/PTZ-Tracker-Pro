@@ -38,12 +38,28 @@ def ramp_axis(drive: float, pos: float, lo: float, hi: float, margin: float) -> 
     return drive
 
 
+def _aligned(drive: float, pos: float, limits: tuple[float, float], direction: float,
+             margin: float) -> float:
+    # ramp_axis assumes a positive drive INCREASES the position. Measure the axis in a
+    # coordinate where that holds (direction * position), and the bounds with it.
+    lo, hi = sorted((direction * limits[0], direction * limits[1]))
+    return ramp_axis(drive, direction * pos, lo, hi, margin)
+
+
 def soft_limit(cmd: PanTiltZoom, pan_pos: float, tilt_pos: float,
                pan_limits: tuple[float, float], tilt_limits: tuple[float, float],
-               margin: float) -> PanTiltZoom:
-    """Apply soft limits to a drive command given the current pan/tilt position."""
+               margin: float, pan_dir: float = 1.0, tilt_dir: float = 1.0) -> PanTiltZoom:
+    """Apply soft limits to a drive command given the current pan/tilt position.
+
+    ``pan_dir`` / ``tilt_dir`` say which way the reported position moves for a POSITIVE
+    drive: +1 if it increases, -1 if it decreases. It is a property of the head, not a
+    constant — measured 2026-10-13, a desktop AW-UE150 reports BOTH axes falling for a
+    positive (right / up) drive, while one in hanging mode reports tilt rising. With the
+    wrong sign a limit never slows the head on the way out, and once it is past the bound
+    the only drive it allows is further out.
+    """
     return PanTiltZoom(
-        pan=ramp_axis(cmd.pan, pan_pos, pan_limits[0], pan_limits[1], margin),
-        tilt=ramp_axis(cmd.tilt, tilt_pos, tilt_limits[0], tilt_limits[1], margin),
+        pan=_aligned(cmd.pan, pan_pos, pan_limits, pan_dir, margin),
+        tilt=_aligned(cmd.tilt, tilt_pos, tilt_limits, tilt_dir, margin),
         zoom=cmd.zoom,
     )

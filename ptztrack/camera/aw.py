@@ -219,6 +219,14 @@ class AWClient:
         except Exception:  # noqa: BLE001 — best-effort telemetry
             return None
 
+    def query_install(self) -> str | None:
+        """The head's install position via ``#INS``: "desktop", "hanging" or None."""
+        try:
+            body = self._get(ptz_url(self.host, "INS", scheme=self.scheme)).strip()
+        except Exception:  # noqa: BLE001 — best-effort telemetry
+            return None
+        return {"iNS0": "desktop", "iNS1": "hanging"}.get(body)
+
     def recall_position(self, pan: float, tilt: float, speed: int = 0x0F) -> None:
         """Move to an absolute pan/tilt at a set speed (``#APS``).
 
