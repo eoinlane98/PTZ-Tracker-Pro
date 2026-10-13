@@ -30,7 +30,7 @@ OUT = "ptz_buttons.companionconfig"
 # Cameras, in the order they sit on the deck. The labels are the operator's, not the IPs —
 # the numbering follows the physical layout in the room. Getting this wrong puts the right
 # button on the wrong camera, so it must stay in step with HOSTS in companion_server.py.
-CAMS = [("Cam 1", "10"), ("Cam 2", "11")]
+CAMS = [("Cam 1", "10"), ("Cam 2", "12"), ("Cam 3", "13"), ("Cam 4", "11")]
 
 PTZ_PAGE = "12"
 SHOT_PAGE = "13"

@@ -174,6 +174,10 @@ class AWClient:
     min_gap_s: float = 0.045          # >= 40 ms required by the spec
     refresh_s: float = 1.0            # re-send the current command at least this often
     timeout_s: float = 0.5
+    # A head that must NEVER rotate — e.g. one mounted where panning jams it against an
+    # object. Enforced here, at the only two places a command leaves for the head, so no
+    # feature above (tracking, homing, shot recall, calibration) can pan it by mistake.
+    pan_locked: bool = False
 
     def __post_init__(self) -> None:
         self._last_pts: str | None = None
@@ -221,7 +225,16 @@ class AWClient:
         A one-shot precise move — used for shot recall. Much better than driving toward
         the target with speed commands and watching the position: exact, smooth, and it
         can't overshoot or stall in the head's near-stop crawl.
+
+        On a pan-locked head the pan target is replaced by where the head already is, so
+        only tilt moves. If the current pan cannot be read the move is skipped: aiming at
+        a stored pan we cannot check against is exactly the move the lock exists to stop.
         """
+        if self.pan_locked:
+            pos = self.query_position()
+            if pos is None:
+                return
+            pan = pos[0]
         self._respect_gap()
         self._get(ptz_url(self.host, aps_command(pan, tilt, speed), scheme=self.scheme))
         self._last_pts = None  # our speed state is stale after an absolute move
@@ -252,7 +265,7 @@ class AWClient:
         camera is already stopped. Staying silent while we hold is what lets the
         manual-override handover feel clean instead of fighting the operator.
         """
-        pts = pts_command(cmd.pan, cmd.tilt)
+        pts = pts_command(0.0 if self.pan_locked else cmd.pan, cmd.tilt)
         now = time.monotonic()
         changed = pts != self._last_pts
         holding = pts == pts_command(0.0, 0.0)

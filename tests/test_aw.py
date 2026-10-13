@@ -66,3 +66,44 @@ def test_client_sends_on_change_and_respects_refresh():
     client.drive(PanTiltZoom(-0.5, 0.0))  # pan changed -> new PTS, zoom unchanged
     assert len(pts()) == 2 and len(zoom()) == 1
     assert pts()[0].endswith("cmd=%23PTS7450&res=1")  # 0.5 -> pan byte 74
+
+
+def test_pan_locked_drive_never_sends_pan():
+    sent: list[str] = []
+    client = aw.AWClient(host="cam", min_gap_s=0.0, pan_locked=True)
+    client._get = lambda url: sent.append(url)
+    client.drive(PanTiltZoom(0.8, 0.5))
+    client.drive(PanTiltZoom(-0.8, -0.5))
+    pts = [u for u in sent if "%23PTS" in u]
+    assert pts and all("%23PTS50" in u for u in pts)    # pan byte held at stop
+    assert not any(u.endswith("cmd=%23PTS5050&res=1") for u in pts)  # tilt still moves
+
+
+def test_pan_locked_recall_keeps_current_pan():
+    sent: list[str] = []
+    client = aw.AWClient(host="cam", min_gap_s=0.0, pan_locked=True)
+    client._get = lambda url: sent.append(url)
+    client.query_position = lambda: (0.25, 0.0)
+    client.recall_position(-0.9, 0.3)
+    aps = [u for u in sent if "%23APS" in u]
+    assert len(aps) == 1
+    assert aps[0] == aw.ptz_url("cam", aw.aps_command(0.25, 0.3))   # pan = where it is
+
+
+def test_pan_locked_recall_skipped_without_position():
+    sent: list[str] = []
+    client = aw.AWClient(host="cam", min_gap_s=0.0, pan_locked=True)
+    client._get = lambda url: sent.append(url)
+    client.query_position = lambda: None
+    client.recall_position(-0.9, 0.3)
+    assert sent == []
+
+
+def test_unlocked_client_still_pans():
+    sent: list[str] = []
+    client = aw.AWClient(host="cam", min_gap_s=0.0)
+    client._get = lambda url: sent.append(url)
+    client.drive(PanTiltZoom(0.5, 0.0))
+    client.recall_position(-0.9, 0.3)
+    assert any(u.endswith("cmd=%23PTS7450&res=1") for u in sent)
+    assert aw.ptz_url("cam", aw.aps_command(-0.9, 0.3)) in sent

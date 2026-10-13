@@ -108,20 +108,27 @@ from ptztrack.ui.preview import draw_overlay
 # desk. Keeping HOSTS in this order means the positional ids fall out for free:
 # ID_TO_HOST["1"] is Cam 1, ["2"] is Cam 2 (see the enumerate() below), and the dashboard
 # renders the tiles left-to-right in the same order the operator counts them.
-#          Cam 1   Cam 2
-#           .10     .11
-# TWO-CAMERA SHOW (2026-09-27): the rig is two AW-UE160KPJ — .10 = serial G4TBA0070,
-# .11 = serial D3TBA0020 (shipped on .15, moved to .11). These are NOT the cameras from the
-# eight-camera rig, so the homes/shots those two addresses used to carry were cleared
-# rather than inherited — stale coordinates from a different body in a different position
-# would have aimed the new cameras at nothing. See camera_homes.json.bak.
-HOSTS = ["192.168.0.10", "192.168.0.11"]
+#          Cam 1   Cam 2   Cam 3   Cam 4
+#           .10     .12     .13     .11
+# FOUR-CAMERA RIG (2026-10-13): four AW-UE150KPJ — .10 = A2TBA0061, .12 = I3TBA0004,
+# .13 = I3TBA0022, .11 = J2TBA0010 (the three on .11-.13 all shipped on .10 and were
+# moved; the operator then numbered them by where they sit, hence the out-of-order IPs). None of
+# these is a body from an earlier rig, so the homes/shots/floor these addresses used to
+# carry were cleared rather than inherited — stale coordinates from a different body in a
+# different position would have aimed the new cameras at nothing (see *.bak files).
+HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.13", "192.168.0.11"]
+
+# Heads that must never pan. Cam 4 (.11) is mounted where rotating jams it against an object
+# (it stalled there once and locked out pan AND tilt until it was power-cycled), and it is
+# hung upside down. Its driver refuses every pan move — tracking, homing and shot recall
+# only ever tilt and zoom it. See AWClient.pan_locked.
+PAN_LOCKED = {"192.168.0.11"}
 
 # Display name per camera, keyed by last octet. The octet stays the identity everywhere
 # that matters mechanically (URLs, stored homes/shots/limits, Companion variables) so a
 # rename is purely cosmetic and never re-keys a stored shot.
 CAM_LABELS = {cid_: str(n) for n, cid_ in
-              enumerate(["10", "11"], 1)}
+              enumerate(["10", "12", "13", "11"], 1)}
 PORT = 8765
 LOOP_HZ = 15.0
 COMPANION_URL = "http://localhost:8000"
@@ -294,6 +301,7 @@ def save_floor_cals() -> None:
 def make_cfg(host: str):
     c = cfgmod.load("config.toml")
     c.camera.host, c.camera.backend, c.camera.scheme = host, "aw", "http"
+    c.camera.pan_locked = host in PAN_LOCKED
     c.video.source = "rtsp"
     c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
     c.video.width, c.video.height = 640, 360

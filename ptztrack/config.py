@@ -18,6 +18,7 @@ class CameraConfig:
     backend: str = "aw"            # "aw" (real AW-UE150) or "mock"
     host: str = "192.168.0.10"     # camera IP (aw backend)
     scheme: str = "http"
+    pan_locked: bool = False       # never send this head a pan move (tilt/zoom only)
 
 
 @dataclass

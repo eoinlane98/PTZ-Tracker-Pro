@@ -19,7 +19,8 @@ def build_camera(cfg: Config):
         return MockCamera()
     from .camera.aw import AWClient
 
-    return AWClient(host=cfg.camera.host, scheme=cfg.camera.scheme)
+    return AWClient(host=cfg.camera.host, scheme=cfg.camera.scheme,
+                    pan_locked=cfg.camera.pan_locked)
 
 
 def build_source(cfg: Config, camera):
