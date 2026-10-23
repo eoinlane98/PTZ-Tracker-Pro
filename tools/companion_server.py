@@ -97,10 +97,12 @@ except ImportError:
 
 from ptztrack import config as cfgmod
 from ptztrack.track import floor, floorcal, framing
+from ptztrack.track import stage as stagemod
+from ptztrack.track import stagelink
 from ptztrack.track.profiles import (DEFAULT_PROFILE, PROFILE_ORDER, PROFILES,
                                      profile_size)
 from ptztrack.cli import _make_loop
-from ptztrack.models import PanTiltZoom
+from ptztrack.models import Box, PanTiltZoom
 from ptztrack.ui.preview import draw_overlay
 
 # Ordered by the operator's CAMERA NUMBER, not by IP — the numbering follows how the
@@ -108,27 +110,41 @@ from ptztrack.ui.preview import draw_overlay
 # desk. Keeping HOSTS in this order means the positional ids fall out for free:
 # ID_TO_HOST["1"] is Cam 1, ["2"] is Cam 2 (see the enumerate() below), and the dashboard
 # renders the tiles left-to-right in the same order the operator counts them.
-#          Cam 1   Cam 2   Cam 3   Cam 4
-#           .10     .12     .13     .11
-# FOUR-CAMERA RIG (2026-10-13): four AW-UE150KPJ — .10 = A2TBA0061, .12 = I3TBA0004,
-# .13 = I3TBA0022, .11 = J2TBA0010 (the three on .11-.13 all shipped on .10 and were
-# moved; the operator then numbered them by where they sit, hence the out-of-order IPs). None of
-# these is a body from an earlier rig, so the homes/shots/floor these addresses used to
-# carry were cleared rather than inherited — stale coordinates from a different body in a
-# different position would have aimed the new cameras at nothing (see *.bak files).
-HOSTS = ["192.168.0.10", "192.168.0.12", "192.168.0.13", "192.168.0.11"]
+#          Cam 1   Cam 2   Cam 3   Cam 4   Cam 5   Cam 6   Cam 7
+#           .10     .11     .12     .13     .14     .15     .16
+# SEVEN-CAMERA RIG (2026-10-23): seven AW-UE150KPJ — .10 = I3TBA0038, .11 = C9TBA0156,
+# .12 = K4TBA0019, .13 = H3TBA0075, .14 = K1TBA0118, .15 = C9TBA0168, .16 = A2TBA0061.
+# All shipped on the factory .10 and were re-addressed in arrival order; the operator has
+# not numbered them by position yet, so for now Cam N is simply the Nth address. Homes,
+# shots, limits and floor curves keyed to these addresses belonged to other bodies and
+# were cleared (see *.bak files).
+HOSTS = [f"192.168.0.{n}" for n in range(10, 17)]
 
-# Heads that must never pan. Cam 4 (.11) is mounted where rotating jams it against an object
-# (it stalled there once and locked out pan AND tilt until it was power-cycled), and it is
-# hung upside down. Its driver refuses every pan move — tracking, homing and shot recall
-# only ever tilt and zoom it. See AWClient.pan_locked.
-PAN_LOCKED = {"192.168.0.11"}
+# Heads that must never pan. Empty on this rig: the head that jammed (J2TBA0010, which
+# sat on .11 in the four-camera rig) is not part of it, and .11 is now a different body.
+# See AWClient.pan_locked.
+PAN_LOCKED: set[str] = set()
+
+# The fixed wide OVERVIEW camera (OpenFollow-style). It never tracks and is never moved by
+# anything here: the operator draws the stage on its picture (/stage), and those zones are
+# only true for the exact framing they were drawn at. So it is held at that framing, and
+# put back if someone nudges it from the RP150. It runs its own detector on the 1080p
+# stream, cropped to the drawn stage, and judges each person by where their feet are.
+OVERVIEW_HOST = "192.168.0.16"            # Cam 7
+PTZ_HOSTS = [h for h in HOSTS if h != OVERVIEW_HOST]   # what "all" commands act on
+STAGE_FILE = "stage_zones.json"
+STAGE_LINKS_FILE = "stage_links.json"   # which PTZs use the overview, and their fits
+STAGE_STALE_S = 1.0        # overview data older than this is not used to gate anyone
+OVERVIEW_HZ = 4.0          # people on a stage do not need 15 Hz to be found
+OVERVIEW_IMGSZ = 1280      # the stage crop is wide; people in it are small
+OVERVIEW_POSE_TOL = (0.003, 0.003, 0.01)   # pan, tilt, zoom drift that counts as MOVED
+OVERVIEW_SETTLE_S = 3.0    # moved and then still this long -> put it back
 
 # Display name per camera, keyed by last octet. The octet stays the identity everywhere
 # that matters mechanically (URLs, stored homes/shots/limits, Companion variables) so a
 # rename is purely cosmetic and never re-keys a stored shot.
 CAM_LABELS = {cid_: str(n) for n, cid_ in
-              enumerate(["10", "12", "13", "11"], 1)}
+              enumerate([h.split(".")[-1] for h in HOSTS], 1)}
 PORT = 8765
 LOOP_HZ = 15.0
 COMPANION_URL = "http://localhost:8000"
@@ -315,6 +331,11 @@ def make_cfg(host: str):
     c.video.source = "rtsp"
     c.video.device = f"rtsp://{host}/mediainput/h264/stream_3"
     c.video.width, c.video.height = 640, 360
+    if host == OVERVIEW_HOST:
+        # Full 1080p: on a wide shot of the whole stage a presenter is ~25 px tall in the
+        # 640x360 stream, which is below what the detector finds reliably.
+        c.video.device = f"rtsp://{host}/mediainput/h264/stream_1"
+        c.video.width, c.video.height = 1920, 1080
     c.detect.backend, c.detect.model = "yolo", MODEL   # ONNX: ~2.5x faster than .pt here
     # The RTSP feed (stream_3) is only 640x360, so inferring at 384 letterboxed it down to
     # 384x216 and threw away ~40% of the linear detail WHILE TRACKING — exactly when the
@@ -510,6 +531,8 @@ def _arm(h: str, quiet: bool = False) -> bool:
         # Re-attached on every arm, so a re-armed camera keeps its floor guard and a
         # freshly calibrated one picks it up without a restart.
         lp.floor_cal = floor_cal.get(h)
+        if h in globals().get("stage_links", {}):
+            lp.stage_gate = _make_stage_gate(h)
         loops[h] = lp
         cam_lock.setdefault(h, threading.Lock())
         apply_limits(h)
@@ -520,7 +543,7 @@ def _arm(h: str, quiet: bool = False) -> bool:
     auto_manual[h] = False
     locked_on[h] = False
     set_mode(h, cam_mode.get(h, DEFAULT_PROFILE))
-    set_state(h, "idle")
+    set_state(h, "overview" if h == OVERVIEW_HOST else "idle")
     return True
 
 
@@ -758,6 +781,363 @@ for _h in HOSTS:
     threading.Thread(target=_worker, args=(_h,), daemon=True).start()
 
 
+# ---------------------------------------------------------------- overview camera
+# Cam 7 watches the whole stage from a fixed framing. The operator draws the stage on its
+# picture in /stage; this worker finds people in that picture and marks each one as on
+# or off the stage by where their feet are. Nothing here ever drives the head except the
+# guard below, and that only ever puts it BACK where the zones were drawn.
+stage_map = stagemod.StageMap.load(_load_json(STAGE_FILE))
+overview_people: list = []     # [(Box, on_stage | None)] in full-frame pixels
+overview_size = (1920, 1080)   # frame size those boxes are in
+overview_moved = False         # True while the head is off the framing the zones fit
+overview_fps = 0.0
+overview_t = 0.0               # monotonic time of the newest overview detection
+_stage_lock = threading.Lock()
+
+
+def save_stage(m) -> None:
+    try:
+        with open(STAGE_FILE, "w") as f:
+            json.dump(m.dump(), f, indent=2)
+    except Exception as e:
+        print(f"could not save stage zones: {e}", flush=True)
+
+
+def _overview_pose():
+    lp = loops.get(OVERVIEW_HOST)
+    if lp is None:
+        return None
+    p, z = lp.camera.query_position(), lp.camera.query_zoom()
+    return None if p is None or z is None else (p[0], p[1], z)
+
+
+def _overview_worker() -> None:
+    global overview_people, overview_size, overview_fps, overview_t
+    from ptztrack.track.loop import _boost
+    period = 1.0 / OVERVIEW_HZ
+    while True:
+        t0 = time.monotonic()
+        lp = loops.get(OVERVIEW_HOST)
+        frame = lp.source.read() if lp is not None else None
+        if frame is None:
+            time.sleep(0.25)
+            continue
+        fh, fw = frame.shape[:2]
+        with _stage_lock:
+            m = stage_map
+        # Detect only on the stage (plus the space above it): cropping is what makes a
+        # person on a whole-stage wide shot big enough for the detector to find.
+        x0, y0, x1, y1 = m.crop(fw, fh)
+        try:
+            lp.detector.imgsz = OVERVIEW_IMGSZ
+            crop = frame[y0:y1, x0:x1]
+            found = lp.detector.detect(_boost(crop) if lp.boost else crop)
+        except Exception as e:
+            print(f"overview detect error: {e}", flush=True)
+            time.sleep(1.0)
+            continue
+        boxes = [Box(b.x + x0, b.y + y0, b.w, b.h, b.score) for b in found]
+        # Zones drawn at a framing the head is no longer at are wrong, so while it is off
+        # its locked framing nobody is judged at all (None) rather than judged badly.
+        if m.configured and not overview_moved:
+            people = m.classify(boxes, fw, fh)
+        else:
+            people = [(b, None) for b in boxes]
+        with _stage_lock:
+            overview_people, overview_size = people, (fw, fh)
+            overview_t = time.monotonic()
+        dt = time.monotonic() - t0
+        overview_fps = 0.8 * overview_fps + 0.2 * (1.0 / max(dt, period))
+        if period - dt > 0:
+            time.sleep(period - dt)
+
+
+def _overview_guard() -> None:
+    """Hold the overview at the framing its zones were drawn at.
+
+    If the head is moved (someone on the RP150), flag it MOVED at once — the zones are
+    wrong from that moment — and once it has been still for OVERVIEW_SETTLE_S, put it
+    back. Waiting for it to settle means we never fight an operator mid-move.
+    """
+    global overview_moved
+    last, still_since = None, None
+    while True:
+        time.sleep(1.0)
+        with _stage_lock:
+            pose = stage_map.pose
+        if pose is None or OVERVIEW_HOST not in loops:
+            overview_moved, last, still_since = False, None, None
+            continue
+        cur = _overview_pose()
+        if cur is None:
+            continue
+        off = any(abs(c - p) > t for c, p, t in zip(cur, pose, OVERVIEW_POSE_TOL))
+        if not off:
+            if overview_moved:
+                print("overview (cam 7) back on its locked framing", flush=True)
+                set_state(OVERVIEW_HOST, "overview")
+            overview_moved, last, still_since = False, cur, None
+            continue
+        if not overview_moved:
+            overview_moved = True
+            set_state(OVERVIEW_HOST, "moved")
+            print("overview (cam 7) MOVED off its locked framing — stage zones "
+                  "suspended until it is back", flush=True)
+        moving = last is not None and any(abs(c - l) > t for c, l, t
+                                          in zip(cur, last, OVERVIEW_POSE_TOL))
+        last = cur
+        if moving:
+            still_since = None
+            continue
+        still_since = still_since or time.monotonic()
+        if time.monotonic() - still_since >= OVERVIEW_SETTLE_S:
+            print("overview (cam 7) still and off position — returning it", flush=True)
+            cam = loops[OVERVIEW_HOST].camera
+            try:
+                cam.recall_zoom(pose[2])
+                cam.recall_position(pose[0], pose[1], SHOT_SPEED)
+            except Exception as e:
+                print(f"overview return failed: {e}", flush=True)
+            still_since = None
+            time.sleep(4.0)
+
+
+def relock_overview() -> str:
+    """Accept wherever the overview is pointing now as its locked framing."""
+    global overview_moved
+    pose = _overview_pose()
+    if pose is None:
+        return "offline"
+    with _stage_lock:
+        stage_map.pose = pose
+        save_stage(stage_map)
+    overview_moved = False
+    set_state(OVERVIEW_HOST, "overview")
+    print(f"overview (cam 7) locked at pan {pose[0]:.3f} tilt {pose[1]:.3f} "
+          f"zoom {pose[2]:.2f}", flush=True)
+    return "locked"
+
+
+def overview_overlay(width: int = 960):
+    """Cam 7's picture with the stage zones and who is (not) on stage drawn on it."""
+    import numpy as np
+    lp = loops.get(OVERVIEW_HOST)
+    frame = lp.source.read() if lp is not None else None
+    if frame is None:
+        return None
+    fh, fw = frame.shape[:2]
+    img = cv2.resize(frame, (width, int(width * fh / fw)))
+    H, W = img.shape[:2]
+    with _stage_lock:
+        m, people, (pw, ph) = stage_map, list(overview_people), overview_size
+    green, red, grey, amber = (70, 200, 70), (70, 70, 230), (150, 150, 150), (0, 170, 255)
+    if m.zones:
+        shade = img.copy()
+        for z in m.zones:
+            pts = np.array([[int(x * W), int(y * H)] for x, y in z.points], np.int32)
+            cv2.fillPoly(shade, [pts], green if z.kind == stagemod.STAGE else red)
+        img = cv2.addWeighted(shade, 0.16, img, 0.84, 0)
+        for z in m.zones:
+            pts = np.array([[int(x * W), int(y * H)] for x, y in z.points], np.int32)
+            col = green if z.kind == stagemod.STAGE else red
+            cv2.polylines(img, [pts], True, col, 1, cv2.LINE_AA)
+            tx, ty = pts[:, 0].min() + 4, pts[:, 1].min() + 14
+            cv2.putText(img, z.name.upper(), (int(tx), int(ty)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4, col, 1, cv2.LINE_AA)
+    sx, sy = W / pw, H / ph
+    for b, on in people:
+        col = amber if on is None else (green if on else grey)
+        p0 = (int(b.x * sx), int(b.y * sy))
+        p1 = (int((b.x + b.w) * sx), int((b.y + b.h) * sy))
+        cv2.rectangle(img, p0, p1, col, 2 if on else 1)
+        cv2.circle(img, (int(b.cx * sx), p1[1]), 3, col, -1, cv2.LINE_AA)
+    n_on = sum(1 for _, on in people if on)
+    if overview_moved:
+        text, col = "MOVED - stage zones off until it is back on its framing", amber
+    elif not m.configured:
+        text, col = "NO STAGE DRAWN - press Edit Stage", amber
+    else:
+        text, col = f"OVERVIEW  on stage: {n_on}   ignored: {len(people) - n_on}", green
+    cv2.rectangle(img, (0, 0), (W, 22), (0, 0, 0), -1)
+    cv2.putText(img, text, (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 1, cv2.LINE_AA)
+    return img
+
+
+# ---------------------------------------------------------------- stage-linked PTZs
+# A PTZ that is LINKED only follows people the overview has standing on the stage. Which
+# PTZs are linked is the operator's choice (Stage button on each tile, or /stagelink/<id>),
+# saved with each camera's calibration points in STAGE_LINKS_FILE.
+stage_links = {h: stagelink.StageLink.load(_load_json(STAGE_LINKS_FILE).get(h))
+               for h in PTZ_HOSTS}
+stage_targets: dict = {}       # host -> last projected on-stage feet (pixels) or None
+
+
+def save_stage_links() -> None:
+    try:
+        with open(STAGE_LINKS_FILE, "w") as f:
+            json.dump({h: l.dump() for h, l in stage_links.items()}, f, indent=2)
+    except Exception as e:
+        print(f"could not save stage links: {e}", flush=True)
+
+
+def _ptz_k(h: str, zoom):
+    cal = floor_cal.get(h)
+    if cal is None or not cal.curve or zoom is None:
+        return None
+    return floor.pixels_per_tilt(zoom, cal.curve)
+
+
+def _stage_targets(h: str, fw: int, fh: int, pt, zoom):
+    """Where the overview's on-stage people's feet are in this PTZ's picture.
+
+    None when it cannot be judged — not linked, not calibrated, no scale, no position, or
+    the overview's data is stale, moved or unconfigured. None fails OPEN (the PTZ tracks
+    as it would unlinked), the same choice the floor guard makes: a guard that blinds a
+    camera mid-show is worse than one that briefly lets the wall through.
+    """
+    link = stage_links.get(h)
+    lp = loops.get(h)
+    if link is None or not link.enabled or not link.calibrated or lp is None or pt is None:
+        return None
+    k = _ptz_k(h, zoom)
+    if not k:
+        return None
+    with _stage_lock:
+        people, (ow, oh), t = list(overview_people), overview_size, overview_t
+        configured = stage_map.configured
+    if overview_moved or not configured or time.monotonic() - t > STAGE_STALE_S:
+        return None
+    out = []
+    for b, on in people:
+        if not on:
+            continue
+        q = link.overview_to_pt(*stagemod.feet(b, ow, oh))
+        if q is not None:
+            out.append(stagelink.pt_to_pixel(q[0], q[1], fw, fh, pt[0], pt[1], k,
+                                             lp.pan_dir))
+    return out
+
+
+def _make_stage_gate(h: str):
+    def gate(boxes, fw, fh, pt, zoom):
+        targets = _stage_targets(h, fw, fh, pt, zoom)
+        stage_targets[h] = targets
+        return boxes if targets is None else stagelink.gate(boxes, targets, fw, fh)
+    return gate
+
+
+def set_stage_link(h: str, on: bool | None = None) -> str:
+    link = stage_links.get(h)
+    if link is None:
+        return "n/a"
+    link.enabled = (not link.enabled) if on is None else on
+    save_stage_links()
+    print(f"cam {cid(h)} stage link -> {'ON' if link.enabled else 'OFF'}", flush=True)
+    return "on" if link.enabled else "off"
+
+
+def stage_link_status() -> dict:
+    out = {}
+    for h, link in stage_links.items():
+        ho = link.holdout()
+        has_scale = bool(floor_cal.get(h) and floor_cal[h].curve)
+        live = stage_targets.get(h) is not None and cam_state.get(h) == "tracking"
+        out[cid(h)] = {"enabled": link.enabled, "points": len(link.points),
+                       "spots": len(link.spots()), "mode": link.mode,
+                       "calibrated": link.calibrated, "scale": has_scale,
+                       "error_deg": round(max(ho), 2) if ho else None,
+                       "live": live}
+    return out
+
+
+def capture_stage_point() -> str:
+    """Record one calibration point for every linked PTZ.
+
+    Needs exactly ONE person on stage according to the overview, and each PTZ must see
+    exactly one person with their feet in frame. Their overview feet and the direction of
+    their feet from the PTZ become a matched pair. Walk them round the stage — corners
+    and centre — and capture at each spot: 4+ points spread out gives a full fit.
+    """
+    with _stage_lock:
+        people, (ow, oh), t = list(overview_people), overview_size, overview_t
+    if time.monotonic() - t > STAGE_STALE_S or overview_moved:
+        return "overview has no fresh data — is cam 7 up and on its locked framing?"
+    on = [b for b, o in people if o]
+    if len(on) != 1:
+        return (f"need exactly ONE person on stage in the overview — it sees {len(on)}. "
+                "Clear the stage except for the person walking the points.")
+    u, v = stagemod.feet(on[0], ow, oh)
+    report = []
+    for h, link in stage_links.items():
+        if not link.enabled:
+            continue
+        lp = loops.get(h)
+        name = f"cam {CAM_LABELS.get(cid(h), cid(h))}"
+        if lp is None:
+            report.append(f"{name}: offline"); continue
+        if cam_state.get(h) == "tracking" and last_result.get(h) is not None:
+            frame, cands = last_result[h].frame, list(last_result[h].candidates)
+        else:
+            frame = lp.source.read()
+            cands = lp.detector.detect(frame) if frame is not None else []
+        if frame is None:
+            report.append(f"{name}: no picture"); continue
+        fh_, fw_ = frame.shape[:2]
+        seen = [b for b in cands if b.y + b.h < 0.97 * fh_]
+        if len(seen) != 1:
+            report.append(f"{name}: sees {len(seen)} people with feet in frame "
+                          "(needs exactly 1) — skipped"); continue
+        pt, zoom = lp.camera.query_position(), lp.camera.query_zoom()
+        k = _ptz_k(h, zoom)
+        if pt is None or not k:
+            report.append(f"{name}: " + ("no position" if pt is None
+                                         else "needs scale calibration first")); continue
+        b = seen[0]
+        p, tl = stagelink.pixel_to_pt(b.cx, b.y + b.h, fw_, fh_, pt[0], pt[1], k,
+                                      lp.pan_dir)
+        link.points.append([[u, v], [p, tl]])
+        try:
+            link.refit()
+        except Exception as e:
+            link.points.pop()
+            report.append(f"{name}: fit failed ({e}) — point dropped"); continue
+        report.append(f"{name}: {_fit_summary(link)}")
+    save_stage_links()
+    msg = f"feet at ({u:.3f}, {v:.3f}) | " + (" | ".join(report) or "no PTZ is linked")
+    print("stage point: " + msg, flush=True)
+    return msg
+
+
+def _fit_summary(link) -> str:
+    n = len(link.spots())
+    if not link.calibrated:
+        return f"{n} spot(s) — need {stagelink.MIN_POINTS} different spots to start"
+    if link.mode == "across":
+        return (f"{n} spots, across-stage only — add spots at the FRONT and BACK "
+                "edges to fit depth")
+    ho = link.holdout()
+    acc = f", accuracy ~{max(ho):.1f} deg (each spot predicted from the others)" if ho else \
+          " — one more spot to measure accuracy"
+    return f"{n} spots, full fit{acc}"
+
+
+def clear_stage_points(h: str) -> str:
+    link = stage_links.get(h)
+    if link is None:
+        return "n/a"
+    link.points, link.h = [], None
+    save_stage_links()
+    return "cleared"
+
+
+for _h in PTZ_HOSTS:              # cameras armed before this point get their gate now
+    if _h in loops:
+        loops[_h].stage_gate = _make_stage_gate(_h)
+
+threading.Thread(target=_overview_worker, daemon=True).start()
+threading.Thread(target=_overview_guard, daemon=True).start()
+
+
 # ---------------------------------------------------------------- actions
 def _home_one(h: str, gen: int) -> None:
     """Drive the head back to its home shot, unless the operator interrupts.
@@ -957,7 +1337,7 @@ def learn_framing(h: str | None = None) -> str:
     the full-body profiles (headroom + footroom); if the body is cropped it teaches COWBOY
     (headroom + cut). You don't tell it which kind of shot you framed — it can see.
     """
-    hosts = [h] if h else list(loops)
+    hosts = [h] if h else [x for x in loops if x != OVERVIEW_HOST]
     full, cropped, refused = [], [], []
     for x in hosts:
         # ONLY learn from a shot a HUMAN framed. This is the whole ballgame.
@@ -1345,13 +1725,16 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
  /* keep the IP visible but quiet: the operator works in camera numbers, but every
     diagnostic (logs, URLs, stored shots) is keyed by octet, so hiding it entirely
     makes "cam 3 is offline" impossible to act on. */
- .ip{font-size:11px;color:#777;margin-left:-4px}
+ .ip{font-size:12px;color:#bbb;font-family:ui-monospace,Menlo,monospace}
  .badge{font-size:11px;padding:2px 8px;border-radius:99px;text-transform:uppercase;letter-spacing:.04em}
  .home{font-size:11px;color:#8c8}.home.unset{color:#e0a030}
  .idle{background:#333;color:#aaa}.tracking{background:#0a7f3f;color:#fff}
  .homing{background:#8a5a00;color:#fff}.manual{background:#1e5fa8;color:#fff}
  .locked{background:#7d3fbf;color:#fff}.offline{background:#8a1f1f;color:#fff}
  .waiting{background:#4a4a2a;color:#e8e0a0}
+ .overview{background:#1d5e66;color:#fff}.moved{background:#b5651d;color:#fff}
+ .stg.on{background:#0a7f3f;border-color:#0a7f3f;color:#fff}
+ .stg.warn{background:#8a5a00;border-color:#8a5a00;color:#fff}
  .sp{flex:1}
  button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:5px;
         padding:3px 7px;cursor:pointer;font-size:11px;white-space:nowrap}
@@ -1363,6 +1746,8 @@ DASH_HTML = """<!doctype html><meta charset=utf-8><title>PTZ Tracker — Multivi
 <script>
 const cams = CAMS;
 const labels = LABELS;          // octet -> operator's camera number
+const ips = CAM_IPS;            // octet -> full camera IP, shown on every tile
+const overviewId = OVERVIEW_ID; // the fixed wide camera: it is never driven from here
 const g = document.getElementById('g');
 // Browsers cap concurrent HTTP/1.1 connections at ~6 PER ORIGIN, and an MJPEG <img> holds
 // one open FOREVER. At six cameras that ceiling is hit exactly and the last tile never gets
@@ -1376,15 +1761,33 @@ function previewUrl(c){
   return `http://${h}:${PV_PORT}/preview/${c}?t=${Date.now()}`;
 }
 for (const c of cams) {
+  if (c === overviewId) {
+    g.insertAdjacentHTML('beforeend', `
+   <div class=tile>
+     <img src="${previewUrl(c)}" id="img${c}" title="overview: draw the stage in Edit Stage">
+     <div class=bar>
+       <span class=name>CAM ${labels[c] || c}</span><span class=ip>${ips[c] || c}</span>
+       <span class="badge overview" id="s${c}">overview</span>
+       <span class=sp></span>
+       <button onclick="window.open('/stage','stage')">Edit Stage</button>
+       <button onclick="fetch('/stagecal/capture').then(r=>r.text()).then(alert)"
+               title="one person on stage: record a calibration point for every Stage-linked camera">Capture Point</button>
+       <button onclick="if(confirm('Lock the overview at its CURRENT framing? Stage zones drawn at the old framing will be wrong until you redraw them.')) fetch('/overview/relock')">Lock Here</button>
+     </div>
+   </div>`);
+    continue;
+  }
   g.insertAdjacentHTML('beforeend', `
    <div class=tile>
      <img src="${previewUrl(c)}" id="img${c}" title="click a person to follow them"
           onclick="follow(event, '${c}')">
      <div class=bar>
-       <span class=name>CAM ${labels[c] || c}</span><span class=ip>.${c}</span>
+       <span class=name>CAM ${labels[c] || c}</span><span class=ip>${ips[c] || c}</span>
        <span class="badge idle" id="s${c}">idle</span>
        <span class=home id="h${c}" title="saved home (pan / tilt / zoom)">home …</span>
        <span class=sp></span>
+       <button onclick="fetch('/stagelink/${c}').then(pollLinks)" id="st${c}" class=stg
+               title="follow only people the overview (cam 7) has on the stage">Stage: …</button>
        <button onclick="fetch('/toggle/${c}')">Track / Stop</button>
        <button onclick="fetch('/shot/${c}')" title="cycle WIDE -> MED -> TIGHT">Shot ▸</button>
        <button onclick="fetch('/mode/${c}')" id="m${c}"
@@ -1430,6 +1833,26 @@ for (const c of cams) {
   const img = document.getElementById('img'+c);
   if (img) img.onerror = () => setTimeout(() => reload(c), 2000);
 }
+// Stage link per PTZ: OFF, ON (calibrated, n points) or ON but not ready yet.
+async function pollLinks(){
+  try{
+    const d = await (await fetch('/stagelink')).json();
+    for (const [id, v] of Object.entries(d)) {
+      const b = document.getElementById('st'+id);
+      if (!b) continue;
+      if (!v.enabled) { b.textContent = 'Stage: OFF'; b.className = 'stg'; b.title = 'click to follow only people cam 7 has on stage'; continue; }
+      const ready = v.calibrated && v.scale;
+      b.textContent = !v.scale ? 'Stage: ON · needs scale cal' :
+                      !ready ? `Stage: ON · ${v.spots}/3 spots` :
+                      v.mode === 'across' ? `Stage: ON · ${v.spots} spots (across only)` :
+                      `Stage: ON · ${v.spots} spots`;
+      b.className = 'stg ' + (ready ? 'on' : 'warn');
+      b.title = !ready ? 'linked, but not used until calibrated — it tracks as normal meanwhile'
+              : v.mode === 'across' ? 'calibrated across the stage only — capture spots at the front and back edges to fit depth'
+              : `full fit from ${v.spots} spots` + (v.error_deg != null ? `, accuracy ~${v.error_deg}°` : '');
+    }
+  }catch(e){}
+}
 let down = false;
 async function poll(){
   try{
@@ -1470,12 +1893,17 @@ async function poll(){
       const b = document.getElementById('m'+id);
       if (b) b.textContent = md + ' ▸';
     }
+    await pollLinks();
   }catch(e){ down = true; }
   setTimeout(poll, 1000);
 }
 poll();
 </script>
 """
+
+
+OVERVIEW_REFUSED = {"follow", "mode", "learnframing", "shot", "setshot", "calscale",
+                    "calfloor", "start", "stop", "toggle", "sethome", "take", "auto"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1506,7 +1934,9 @@ class Handler(BaseHTTPRequestHandler):
                 t0 = time.monotonic()
                 lp = loops.get(h)
                 img = None
-                if lp is not None:
+                if h == OVERVIEW_HOST:
+                    img = overview_overlay()
+                elif lp is not None:
                     res = last_result.get(h)
                     if res is not None and res.frame is not None:
                         # Show where the floor guard's line sits, so what it rejects is
@@ -1517,6 +1947,12 @@ class Handler(BaseHTTPRequestHandler):
                             lp._real_zoom, lp.floor_cal)
                         img = draw_overlay(res.frame, res, None, 0.0, lp.roi,
                                            floor_y=fy)
+                        # Where the overview says on-stage people's feet are: the gate
+                        # only lets through a detection standing on one of these.
+                        for tx, ty in (stage_targets.get(h) or []):
+                            x_, y_ = int(tx), int(min(ty, img.shape[0] - 6))
+                            cv2.drawMarker(img, (x_, y_), (0, 170, 255),
+                                           cv2.MARKER_DIAMOND, 14, 2, cv2.LINE_AA)
                     else:
                         img = lp.source.read()
                 if img is not None:
@@ -1544,14 +1980,106 @@ class Handler(BaseHTTPRequestHandler):
         if cmd in ("", "dashboard"):
             ids = json.dumps([cid(h) for h in HOSTS])
             labels = json.dumps({cid(h): CAM_LABELS.get(cid(h), cid(h)) for h in HOSTS})
+            ips = json.dumps({cid(h): h for h in HOSTS})
             cols = str(min(len(HOSTS), 4) or 1)
             return self._ok(DASH_HTML.replace("GRIDCOLS", cols)
-                                     .replace("CAMS", ids).replace("LABELS", labels),
+                                     .replace("CAMS", ids).replace("LABELS", labels)
+                                     .replace("CAM_IPS", ips)
+                                     .replace("OVERVIEW_ID", json.dumps(cid(OVERVIEW_HOST))),
                             "text/html; charset=utf-8")
 
         if cmd == "preview":
             h = ID_TO_HOST.get(arg or "")
             return self._mjpeg(h) if h else self._not_found()
+
+        if cmd == "snapshot":           # one raw full-resolution frame, no overlay
+            h = ID_TO_HOST.get(arg or "")
+            lp = loops.get(h) if h else None
+            frame = lp.source.read() if lp is not None else None
+            if frame is None:
+                return self._not_found()
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            b = buf.tobytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
+
+        if cmd == "stage":
+            if arg is None:
+                path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "stage_editor.html")
+                with open(path, encoding="utf-8") as f:
+                    page = f.read()
+                return self._ok(page.replace("OVERVIEW_ID",
+                                             json.dumps(cid(OVERVIEW_HOST))),
+                                "text/html; charset=utf-8")
+            if arg == "zones" and self.command == "POST":
+                global stage_map, overview_moved
+                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    new = stagemod.StageMap.load(json.loads(self.rfile.read(n) or b"{}"))
+                except Exception as e:
+                    return self._ok(json.dumps({"ok": False, "error": str(e)}),
+                                    "application/json")
+                # The zones were drawn on the picture as it is NOW, so now is the framing
+                # they are true for — lock the overview here.
+                pose = _overview_pose()
+                with _stage_lock:
+                    new.pose = pose or stage_map.pose
+                    stage_map = new
+                    save_stage(stage_map)
+                overview_moved = False
+                if pose is not None:
+                    set_state(OVERVIEW_HOST, "overview")
+                print(f"stage zones saved: {len(new.zones)} zone(s); overview locked at "
+                      f"{new.pose}", flush=True)
+                return self._ok(json.dumps({"ok": True, "zones": len(new.zones),
+                                            "locked": new.pose is not None}),
+                                "application/json")
+            if arg == "zones":
+                with _stage_lock:
+                    d = stage_map.dump()
+                d["moved"] = overview_moved
+                return self._ok(json.dumps(d), "application/json")
+            if arg == "people":
+                with _stage_lock:
+                    people, (fw, fh) = list(overview_people), overview_size
+                out = [{"box": [b.x / fw, b.y / fh, b.w / fw, b.h / fh],
+                        "feet": list(stagemod.feet(b, fw, fh)), "on_stage": on,
+                        "score": round(b.score, 2)} for b, on in people]
+                return self._ok(json.dumps({"people": out, "moved": overview_moved,
+                                            "fps": round(overview_fps, 1)}),
+                                "application/json")
+            return self._not_found()
+
+        if cmd == "overview" and arg == "relock":
+            return self._ok(relock_overview())
+
+        # Which PTZs follow the overview's stage: /stagelink (status), /stagelink/<id>
+        # (toggle) or /stagelink/<id>/on|off — the last form is what a deck button wants.
+        if cmd == "stagelink":
+            if arg is None:
+                return self._ok(json.dumps(stage_link_status()), "application/json")
+            h = ID_TO_HOST.get(arg)
+            if h not in stage_links:
+                return self._not_found()
+            want = parts[2] if len(parts) > 2 else None
+            on = {"on": True, "off": False}.get(want) if want else None
+            if want and on is None:
+                return self._not_found()
+            return self._ok(f"{arg}:{set_stage_link(h, on)}")
+
+        if cmd == "stagecal":
+            if arg == "capture":
+                return self._ok(capture_stage_point())
+            h = ID_TO_HOST.get(arg or "")
+            if h in stage_links and len(parts) > 2 and parts[2] == "clear":
+                return self._ok(f"{arg}:{clear_stage_points(h)}")
+            return self._not_found()
 
         if cmd == "homes":
             out = {}
@@ -1572,6 +2100,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ok("state=" + public_state(h)) if h else self._not_found()
             return self._ok("\n".join(f"{cid(h)}:{public_state(h)}" for h in HOSTS))
 
+        # The overview must hold the framing its stage zones were drawn at, so every
+        # command that would track, move or re-home it is refused rather than obeyed.
+        if (cmd in OVERVIEW_REFUSED and arg not in (None, "all")
+                and ID_TO_HOST.get(arg) == OVERVIEW_HOST):
+            return self._ok(f"{arg}:overview")
+
         if cmd == "follow":
             h = ID_TO_HOST.get(arg or "")
             if not h:
@@ -1585,7 +2119,8 @@ class Handler(BaseHTTPRequestHandler):
         if cmd == "mode":
             name = parts[2] if len(parts) > 2 else None
             if arg == "all":
-                return self._ok(" ".join(f"{cid(h)}:{set_mode(h, name)}" for h in HOSTS))
+                return self._ok(" ".join(f"{cid(h)}:{set_mode(h, name)}"
+                                         for h in PTZ_HOSTS))
             h = ID_TO_HOST.get(arg or "")
             if not h:
                 return self._not_found()
@@ -1619,7 +2154,7 @@ class Handler(BaseHTTPRequestHandler):
             fn = {"start": start_cam, "stop": stop_cam, "toggle": toggle_cam,
                   "sethome": sethome_cam, "take": take_cam, "auto": auto_cam}[cmd]
             if arg is None:
-                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in HOSTS))
+                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in PTZ_HOSTS))
             h = ID_TO_HOST.get(arg)
             return self._ok(f"{arg}:{fn(h)}") if h else self._not_found()
 

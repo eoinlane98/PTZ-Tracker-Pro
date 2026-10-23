@@ -1,0 +1,298 @@
+<!doctype html><meta charset=utf-8><title>Stage Editor</title>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<!-- Served by companion_server.py at /stage. Draw the stage on the overview camera's
+     picture: STAGE areas are where people count, EXCLUDE areas are carved out of them
+     (an LED wall that reaches the floor, a lectern, the crew steps). A person counts
+     when their FEET (bottom-centre of their box) are in a stage area and not in an
+     exclude area. Points are saved normalised to the frame (0..1). -->
+<style>
+ :root{--bg:#111;--panel:#1a1a1a;--line:#333;--text:#eee;--muted:#999;
+       --stage:#46c846;--exclude:#e64646;--accent:#2f8fd8;--amber:#ffaa00}
+ *{box-sizing:border-box}
+ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+           font:13px/1.4 -apple-system,system-ui,sans-serif}
+ body{display:flex;flex-direction:column}
+ header{display:flex;align-items:center;gap:12px;padding:8px 12px;border-bottom:1px solid var(--line)}
+ header h1{font-size:15px;margin:0;font-weight:600}
+ .pill{font-size:11px;padding:2px 8px;border-radius:99px;background:#333;color:#ccc}
+ .pill.ok{background:#1d5e66;color:#fff}.pill.warn{background:#b5651d;color:#fff}
+ main{flex:1;display:flex;min-height:0}
+ #wrap{flex:1;position:relative;min-width:0;display:flex;align-items:center;justify-content:center;padding:8px}
+ canvas{background:#000;max-width:100%;max-height:100%;cursor:crosshair;border-radius:4px}
+ aside{width:290px;flex:0 0 auto;background:var(--panel);border-left:1px solid var(--line);
+       padding:12px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+ button{background:#2a2a2a;color:var(--text);border:1px solid #444;border-radius:5px;
+        padding:6px 10px;cursor:pointer;font-size:12px}
+ button:hover{background:#383838}
+ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+ button.stage{border-color:var(--stage)}button.exclude{border-color:var(--exclude)}
+ button:disabled{opacity:.45;cursor:default}
+ .row{display:flex;gap:6px;flex-wrap:wrap}
+ h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 6px}
+ .zone{display:flex;align-items:center;gap:6px;padding:6px;border:1px solid var(--line);
+       border-radius:5px;margin-bottom:6px;cursor:pointer}
+ .zone.sel{border-color:var(--accent);background:#20262c}
+ .swatch{width:10px;height:10px;border-radius:2px;flex:0 0 auto}
+ .zone input{flex:1;min-width:0;background:#111;color:var(--text);border:1px solid #444;
+             border-radius:4px;padding:3px 5px;font-size:12px}
+ .zone select{background:#111;color:var(--text);border:1px solid #444;border-radius:4px;font-size:12px}
+ .x{padding:2px 7px}
+ .help{color:var(--muted);font-size:12px}
+ .help b{color:var(--text);font-weight:600}
+ #msg{min-height:1.4em;font-size:12px}
+ #msg.err{color:var(--exclude)} #msg.ok{color:var(--stage)}
+ @media (max-width:760px){main{flex-direction:column}aside{width:auto;border-left:0;border-top:1px solid var(--line)}}
+</style>
+<header>
+  <h1>Stage Editor — overview camera</h1>
+  <span class=pill id=lock>…</span>
+  <span class=pill id=people>…</span>
+  <span style="flex:1"></span>
+  <label class=help><input type=checkbox id=live checked> live picture</label>
+</header>
+<main>
+  <div id=wrap><canvas id=cv width=1920 height=1080></canvas></div>
+  <aside>
+    <div>
+      <h2>Draw</h2>
+      <div class=row>
+        <button class=stage onclick="startDraw('stage')">+ Stage area</button>
+        <button class=exclude onclick="startDraw('exclude')">+ Exclude area</button>
+      </div>
+    </div>
+    <div>
+      <h2>Areas</h2>
+      <div id=list></div>
+      <div class=help id=empty>No areas yet. Start with <b>+ Stage area</b> and click round the stage floor.</div>
+    </div>
+    <div>
+      <div class=row>
+        <button class=primary id=save onclick="save()">Save &amp; lock camera</button>
+        <button onclick="revert()">Revert</button>
+      </div>
+      <div id=msg></div>
+    </div>
+    <div class=help>
+      <h2>How to</h2>
+      <b>Draw:</b> click each corner of the floor area. Click the first point, double-click or
+      press <b>Enter</b> to close it. <b>Backspace</b> removes the last point, <b>Esc</b> cancels.<br><br>
+      <b>Edit:</b> drag a point to move it. Drag the small dot halfway along an edge to add a
+      point. <b>Right-click</b> (or Alt-click) a point to remove it. <b>Delete</b> removes the selected area.<br><br>
+      Draw on the <b>floor</b>, where people stand: a person counts when their feet are inside
+      a stage area and not inside an exclude area. Dots show people's feet live:
+      <span style="color:var(--stage)">green</span> = on stage,
+      <span style="color:var(--muted)">grey</span> = ignored.<br><br>
+      Saving also <b>locks the camera at its current framing</b>: if it is moved it is put back.
+    </div>
+  </aside>
+</main>
+<script>
+const OV = OVERVIEW_ID;
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const img = new Image();
+let zones = [], saved = '[]', sel = -1, draft = null, drag = null, people = [], hover = null;
+const COL = {stage: '#46c846', exclude: '#e64646'};
+const HIT = 10;  // px, in canvas display pixels
+
+function scale(){ const r = cv.getBoundingClientRect(); return cv.width / r.width; }
+function toNorm(ev){
+  const r = cv.getBoundingClientRect();
+  return [Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)),
+          Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height))];
+}
+function px(p){ return [p[0] * cv.width, p[1] * cv.height]; }
+function dist(a, b){ return Math.hypot((a[0]-b[0]) * cv.width, (a[1]-b[1]) * cv.height) / scale(); }
+
+function inside(x, y, pts){
+  let c = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if ((yi > y) !== (yj > y) && x < xi + (y - yi) * (xj - xi) / (yj - yi)) c = !c;
+  }
+  return pts.length >= 3 && c;
+}
+function onStage(x, y){
+  if (!zones.some(z => z.kind === 'stage' && inside(x, y, z.points))) return false;
+  return !zones.some(z => z.kind === 'exclude' && inside(x, y, z.points));
+}
+const dirty = () => JSON.stringify(zones) !== saved;
+
+function draw(){
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (img.complete && img.naturalWidth) ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  const k = scale();
+  zones.forEach((z, i) => {
+    ctx.beginPath(); z.points.forEach((p, n) => n ? ctx.lineTo(...px(p)) : ctx.moveTo(...px(p)));
+    ctx.closePath();
+    ctx.fillStyle = COL[z.kind] + (i === sel ? '40' : '26'); ctx.fill();
+    ctx.lineWidth = (i === sel ? 3 : 2) * k; ctx.strokeStyle = COL[z.kind]; ctx.stroke();
+    const [lx, ly] = px(z.points.reduce((a, p) => [Math.min(a[0], p[0]), Math.min(a[1], p[1])], [1, 1]));
+    ctx.font = `600 ${13 * k}px system-ui`; ctx.fillStyle = COL[z.kind];
+    ctx.fillText(z.name.toUpperCase(), lx + 6 * k, ly + 16 * k);
+    if (i === sel) {
+      z.points.forEach((p, n) => {
+        const [x, y] = px(p); ctx.beginPath(); ctx.arc(x, y, 6 * k, 0, 7);
+        ctx.fillStyle = '#fff'; ctx.fill(); ctx.lineWidth = 2 * k; ctx.strokeStyle = COL[z.kind]; ctx.stroke();
+        const q = z.points[(n + 1) % z.points.length], m = px([(p[0]+q[0])/2, (p[1]+q[1])/2]);
+        ctx.beginPath(); ctx.arc(m[0], m[1], 4 * k, 0, 7); ctx.fillStyle = COL[z.kind]; ctx.fill();
+      });
+    }
+  });
+  if (draft) {
+    ctx.beginPath(); draft.points.forEach((p, n) => n ? ctx.lineTo(...px(p)) : ctx.moveTo(...px(p)));
+    if (hover) ctx.lineTo(...px(hover));
+    ctx.lineWidth = 2 * k; ctx.setLineDash([8 * k, 6 * k]); ctx.strokeStyle = COL[draft.kind]; ctx.stroke();
+    ctx.setLineDash([]);
+    draft.points.forEach((p, n) => { const [x, y] = px(p); ctx.beginPath();
+      ctx.arc(x, y, (n ? 4 : 7) * k, 0, 7); ctx.fillStyle = COL[draft.kind]; ctx.fill(); });
+  }
+  // People: judged live against the areas as drawn right now, saved or not.
+  for (const pp of people) {
+    const [bx, by, bw, bh] = pp.box, on = zones.length ? onStage(...pp.feet) : null;
+    const c = on === null ? '#ffaa00' : on ? '#46c846' : '#999';
+    ctx.lineWidth = (on ? 3 : 1.5) * k; ctx.strokeStyle = c;
+    ctx.strokeRect(bx * cv.width, by * cv.height, bw * cv.width, bh * cv.height);
+    const [fx, fy] = px(pp.feet); ctx.beginPath(); ctx.arc(fx, fy, 6 * k, 0, 7); ctx.fillStyle = c; ctx.fill();
+  }
+}
+
+function renderList(){
+  const L = document.getElementById('list');
+  document.getElementById('empty').style.display = zones.length ? 'none' : '';
+  L.innerHTML = '';
+  zones.forEach((z, i) => {
+    const d = document.createElement('div');
+    d.className = 'zone' + (i === sel ? ' sel' : '');
+    d.innerHTML = `<span class=swatch style="background:${COL[z.kind]}"></span>
+      <input value="${z.name.replace(/"/g, '&quot;')}" title="name">
+      <select><option value=stage>stage</option><option value=exclude>exclude</option></select>
+      <button class=x title="delete area">✕</button>`;
+    d.onclick = () => { sel = i; renderList(); draw(); };
+    const [inp, , ] = d.getElementsByTagName('input'), s = d.querySelector('select');
+    inp.oninput = () => { z.name = inp.value || z.kind; draw(); status(); };
+    s.value = z.kind; s.onchange = () => { z.kind = s.value; renderList(); draw(); status(); };
+    d.querySelector('.x').onclick = ev => { ev.stopPropagation(); removeZone(i); };
+    L.appendChild(d);
+  });
+  status();
+}
+function status(){
+  document.getElementById('save').textContent = dirty() ? 'Save & lock camera •' : 'Save & lock camera';
+}
+function msg(t, cls){ const m = document.getElementById('msg'); m.textContent = t; m.className = cls || ''; }
+
+function startDraw(kind){
+  const n = zones.filter(z => z.kind === kind).length + 1;
+  draft = {name: kind === 'stage' ? (n > 1 ? `stage ${n}` : 'stage') : `exclude ${n}`, kind, points: []};
+  sel = -1; renderList(); msg('Click round the area. Click the first point or press Enter to close.');
+  draw();
+}
+function finishDraft(){
+  if (!draft) return;
+  if (draft.points.length < 3) { msg('An area needs at least 3 points.', 'err'); return; }
+  zones.push(draft); sel = zones.length - 1; draft = null; hover = null;
+  msg('Area added. Save to use it.'); renderList(); draw();
+}
+function removeZone(i){
+  zones.splice(i, 1); sel = -1; renderList(); draw();
+}
+
+function hitVertex(p){
+  if (sel < 0) return -1;
+  return zones[sel].points.findIndex(q => dist(p, q) <= HIT);
+}
+function hitMid(p){
+  if (sel < 0) return -1;
+  const P = zones[sel].points;
+  return P.findIndex((q, n) => { const r = P[(n + 1) % P.length];
+    return dist(p, [(q[0]+r[0])/2, (q[1]+r[1])/2]) <= HIT; });
+}
+
+cv.addEventListener('mousedown', ev => {
+  const p = toNorm(ev);
+  if (draft) {
+    if (draft.points.length >= 3 && dist(p, draft.points[0]) <= HIT) return finishDraft();
+    draft.points.push(p); draw(); return;
+  }
+  let v = hitVertex(p);
+  if (v >= 0) {
+    if (ev.altKey || ev.button === 2) {
+      if (zones[sel].points.length > 3) zones[sel].points.splice(v, 1);
+      else msg('An area needs at least 3 points — delete the area instead.', 'err');
+      renderList(); draw(); return;
+    }
+    drag = {zone: sel, v}; return;
+  }
+  const m = hitMid(p);
+  if (m >= 0) { zones[sel].points.splice(m + 1, 0, p); drag = {zone: sel, v: m + 1}; draw(); return; }
+  // Select the topmost area under the click (exclude areas sit on top of stage areas).
+  const order = zones.map((z, i) => i).sort((a, b) =>
+    (zones[b].kind === 'exclude') - (zones[a].kind === 'exclude'));
+  sel = order.find(i => inside(p[0], p[1], zones[i].points)) ?? -1;
+  renderList(); draw();
+});
+cv.addEventListener('mousemove', ev => {
+  const p = toNorm(ev);
+  if (drag) { zones[drag.zone].points[drag.v] = p; draw(); status(); return; }
+  if (draft) { hover = p; draw(); return; }
+  cv.style.cursor = (hitVertex(p) >= 0 || hitMid(p) >= 0) ? 'move' : 'crosshair';
+});
+cv.addEventListener('contextmenu', ev => ev.preventDefault());
+window.addEventListener('mouseup', () => { if (drag) { drag = null; renderList(); } });
+cv.addEventListener('dblclick', ev => { if (draft) { draft.points.pop(); finishDraft(); } });
+window.addEventListener('keydown', ev => {
+  if (ev.target.tagName === 'INPUT') return;
+  if (draft) {
+    if (ev.key === 'Enter') finishDraft();
+    else if (ev.key === 'Escape') { draft = null; hover = null; msg(''); draw(); }
+    else if (ev.key === 'Backspace') { draft.points.pop(); draw(); }
+    else return;
+    ev.preventDefault(); return;
+  }
+  if ((ev.key === 'Delete' || ev.key === 'Backspace') && sel >= 0) { removeZone(sel); ev.preventDefault(); }
+});
+window.addEventListener('beforeunload', ev => { if (dirty()) { ev.preventDefault(); ev.returnValue = ''; } });
+
+async function load(){
+  const d = await (await fetch('/stage/zones')).json();
+  zones = d.zones.map(z => ({name: z.name, kind: z.kind, points: z.points}));
+  saved = JSON.stringify(zones); sel = -1; renderList(); draw();
+}
+function revert(){ draft = null; load().then(() => msg('Reverted to the saved areas.')); }
+async function save(){
+  if (draft) finishDraft();
+  if (!zones.some(z => z.kind === 'stage')) { msg('Draw at least one stage area first.', 'err'); return; }
+  const r = await (await fetch('/stage/zones', {method: 'POST',
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({zones})})).json();
+  if (!r.ok) return msg('Not saved: ' + r.error, 'err');
+  saved = JSON.stringify(zones); status();
+  msg(r.locked ? 'Saved. Camera locked at this framing.' : 'Saved, but the camera position could not be read — not locked.', r.locked ? 'ok' : 'err');
+}
+
+function refreshPicture(){
+  const next = new Image();
+  next.onload = () => { img.src = next.src; };
+  next.src = `/snapshot/${OV}?t=${Date.now()}`;
+}
+img.onload = () => {
+  if (cv.width !== img.naturalWidth) { cv.width = img.naturalWidth; cv.height = img.naturalHeight; }
+  draw();
+};
+async function poll(){
+  try {
+    const d = await (await fetch('/stage/people')).json();
+    people = d.people;
+    const on = zones.length ? people.filter(p => onStage(...p.feet)).length : 0;
+    const lk = document.getElementById('lock'), pe = document.getElementById('people');
+    lk.textContent = d.moved ? 'MOVED — returning to locked framing' : 'camera locked';
+    lk.className = 'pill ' + (d.moved ? 'warn' : 'ok');
+    pe.textContent = `${people.length} detected · ${on} on stage · ${d.fps} fps`;
+    if (document.getElementById('live').checked) refreshPicture(); else draw();
+  } catch (e) { document.getElementById('lock').textContent = 'server not reachable'; }
+  setTimeout(poll, 700);
+}
+fetch('/stage/zones').then(r => r.json()).then(d => {
+  if (!d.pose) { const lk = document.getElementById('lock'); lk.textContent = 'not locked yet'; }
+});
+refreshPicture(); load(); poll();
+</script>

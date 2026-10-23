@@ -23,3 +23,5 @@ learned_framing.json
 camera_floor.json
 *.bak
 recordings/
+stage_zones.json
+stage_links.json

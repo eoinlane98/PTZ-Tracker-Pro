@@ -123,6 +123,9 @@ class TrackingLoop:
         # Floor constraint: rejects detections that are not standing on the stage floor
         # (i.e. people shown on an LED wall). None or uncalibrated = no filtering at all.
         self.floor_cal = floor_cal
+        # Overview stage gate: callable(boxes, fw, fh, real_pt, real_zoom) -> boxes that
+        # someone the overview camera has on the stage accounts for. None = not linked.
+        self.stage_gate = None
         self._est_pan = 0.0   # normalized position estimate for soft limits
         self._est_tilt = 0.0
         self.override = override
@@ -310,6 +313,12 @@ class TrackingLoop:
                 cam_tilt = self._real_pt[1] if self._real_pt is not None else None
                 boxes = filter_on_floor(boxes, fh, cam_tilt, self._real_zoom,
                                         self.floor_cal)
+            # Linked to the overview: only people it has standing on the stage. Like the
+            # floor guard, this narrows automatic selection only — click-to-follow still
+            # sees every candidate above.
+            if self.stage_gate is not None:
+                self._poll_real(now)
+                boxes = self.stage_gate(boxes, fw, fh, self._real_pt, self._real_zoom)
             detected = self._select(boxes, fw, fh, frame)
             if detected is not None:
                 if self.cowboy:
