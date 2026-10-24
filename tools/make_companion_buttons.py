@@ -30,7 +30,14 @@ OUT = "ptz_buttons.companionconfig"
 # Cameras, in the order they sit on the deck. The labels are the operator's, not the IPs —
 # the numbering follows the physical layout in the room. Getting this wrong puts the right
 # button on the wrong camera, so it must stay in step with HOSTS in companion_server.py.
-CAMS = [("Cam 1", "10"), ("Cam 2", "12"), ("Cam 3", "13"), ("Cam 4", "11")]
+#
+# SEVEN-CAMERA RIG (2026-10-24): only the two stage-linked tracking cameras go on the deck,
+# by the operator's choice — the other four PTZs are run from the dashboard, and Cam 7 is
+# the locked overview, which has nothing to press. The group buttons act on exactly these
+# cameras (a comma list), NOT on "all": the server's all-camera commands would also start
+# four cameras that have no button here to stop them.
+CAMS = [("Cam 3", "12"), ("Cam 5", "14")]
+GROUP = ",".join(i for _, i in CAMS)
 
 PTZ_PAGE = "12"
 SHOT_PAGE = "13"
@@ -153,7 +160,8 @@ def main() -> int:
                            (f"cam{i}_mode", f"{label} framing profile"),
                            (f"cam{i}_shot", f"{label} current stored shot"),
                            (f"cam{i}_shotnum", f"{label} current shot number"),
-                           (f"cam{i}_home", f"{label} when home was last set")):
+                           (f"cam{i}_home", f"{label} when home was last set"),
+                           (f"cam{i}_stage", f"{label} follows the overview (on/off)")):
             if name not in cv:
                 order += 1
                 cv[name] = {"description": desc, "defaultValue": "",
@@ -227,17 +235,25 @@ def main() -> int:
     # The ALL block sits one blank column clear of the camera strip, so a fumbled press
     # next to a camera button lands on dead grid instead of on every camera at once.
     g0, g1 = str(len(CAMS) + 1), str(len(CAMS) + 2)
-    grid["0"][g0] = button("TRACK\\nALL", http_id, [f"{SERVER}/start"], bg=GREEN)
-    grid["0"][g1] = button("STOP\\nALL", http_id, [f"{SERVER}/stop"], bg=RED)
-    # Hand every camera to the RP150 at once, with no homing move. The panic button.
-    grid["1"][g0] = button("CLAIM\\nALL", http_id, [f"{SERVER}/take"], bg=AMBER)
-    grid["1"][g1] = button("AUTO\\nALL", http_id, [f"{SERVER}/auto"])
-    grid["2"][g0] = button("MODE\\nALL", http_id, [f"{SERVER}/mode/all"])
+    grid["0"][g0] = button("TRACK\\nBOTH", http_id, [f"{SERVER}/start/{GROUP}"], bg=GREEN)
+    grid["0"][g1] = button("STOP\\nBOTH", http_id, [f"{SERVER}/stop/{GROUP}"], bg=RED)
+    # Hand both cameras to the RP150 at once, with no homing move. The panic button.
+    grid["1"][g0] = button("CLAIM\\nBOTH", http_id, [f"{SERVER}/take/{GROUP}"], bg=AMBER)
+    grid["1"][g1] = button("AUTO\\nBOTH", http_id, [f"{SERVER}/auto/{GROUP}"])
+    grid["2"][g0] = button("MODE\\nBOTH", http_id, [f"{SERVER}/mode/{GROUP}"])
     # Learn Framing reads whatever the camera is SHOWING, so a TRACKING camera teaches it
     # its own output and the framing ratchets looser on every press. It stays on the live
     # page because it is used between speakers, but CLAIM the camera before pressing it.
-    grid["2"][g1] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing"],
+    grid["2"][g1] = button("LEARN\\nFRAMING", http_id, [f"{SERVER}/learnframing/{GROUP}"],
                            bg=0x2C3E50)
+    # STAGE: does this camera follow only people the overview (Cam 7) has on the stage?
+    # Green = on. Turning it OFF is the escape hatch if it ever ignores someone it should
+    # follow — the camera drops straight back to ordinary tracking.
+    for (label, i), col in zip(CAMS, (g0, g1)):
+        grid["3"][col] = button(
+            f"STAGE\\n{label}\\n$(internal:custom_cam{i}_stage)", http_id,
+            [f"{SERVER}/stagelink/{i}"],
+            [when(f"cam{i}_stage", "on", GREEN), when(f"cam{i}_stage", "off", 0x3A3A3A)])
     grid["3"][str(cols - 1)] = {"type": "pageup"}          # -> setup page
     p12["controls"] = grid
     p12["gridSize"] = grid_size

@@ -1038,8 +1038,18 @@ def set_stage_link(h: str, on: bool | None = None) -> str:
         return "n/a"
     link.enabled = (not link.enabled) if on is None else on
     save_stage_links()
+    push_stage_var(h)
     print(f"cam {cid(h)} stage link -> {'ON' if link.enabled else 'OFF'}", flush=True)
     return "on" if link.enabled else "off"
+
+
+def push_stage_var(h: str) -> None:
+    """Tell Companion whether this camera follows the overview, for its STAGE button."""
+    link = stage_links.get(h)
+    if link is not None:
+        threading.Thread(target=set_var, args=(f"cam{cid(h)}_stage",
+                                               "on" if link.enabled else "off"),
+                         daemon=True).start()
 
 
 def stage_link_status() -> dict:
@@ -1332,7 +1342,7 @@ def save_learned() -> None:
         print(f"could not save learned framing: {e}", flush=True)
 
 
-def learn_framing(h: str | None = None) -> str:
+def learn_framing(h: str | list | None = None) -> str:
     """Copy the framing of a shot the operator has already dialled in, and adopt it.
 
     Frame a camera exactly as you want it, then press this. The shot is measured in BODY
@@ -1343,7 +1353,8 @@ def learn_framing(h: str | None = None) -> str:
     the full-body profiles (headroom + footroom); if the body is cropped it teaches COWBOY
     (headroom + cut). You don't tell it which kind of shot you framed — it can see.
     """
-    hosts = [h] if h else [x for x in loops if x != OVERVIEW_HOST]
+    hosts = (list(h) if isinstance(h, list) else [h] if h
+             else [x for x in loops if x != OVERVIEW_HOST])
     full, cropped, refused = [], [], []
     for x in hosts:
         # ONLY learn from a shot a HUMAN framed. This is the whole ballgame.
@@ -1908,6 +1919,17 @@ poll();
 """
 
 
+def _host_list(arg: str):
+    """A comma-separated camera list ("12,14") -> hosts, for deck buttons that act on a
+    GROUP of cameras rather than on every camera. The overview is dropped from it, the
+    same as it is from "all". None if any id is unknown, so a typo is a 404, not a
+    silent partial press."""
+    hs = [ID_TO_HOST.get(a.strip()) for a in arg.split(",") if a.strip()]
+    if not hs or any(h is None for h in hs):
+        return None
+    return [h for h in dict.fromkeys(hs) if h != OVERVIEW_HOST]
+
+
 OVERVIEW_REFUSED = {"follow", "mode", "learnframing", "shot", "setshot", "calscale",
                     "calfloor", "start", "stop", "toggle", "sethome", "take", "auto"}
 
@@ -2125,15 +2147,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if cmd == "mode":
             name = parts[2] if len(parts) > 2 else None
-            if arg == "all":
-                return self._ok(" ".join(f"{cid(h)}:{set_mode(h, name)}"
-                                         for h in PTZ_HOSTS))
+            if arg == "all" or (arg and "," in arg):
+                hs = PTZ_HOSTS if arg == "all" else _host_list(arg)
+                if hs is None:
+                    return self._not_found()
+                return self._ok(" ".join(f"{cid(h)}:{set_mode(h, name)}" for h in hs))
             h = ID_TO_HOST.get(arg or "")
             if not h:
                 return self._not_found()
             return self._ok(f"{arg}:{set_mode(h, name)}")
 
         if cmd == "learnframing":
+            if arg and "," in arg:
+                hs = _host_list(arg)
+                return self._ok(learn_framing(hs)) if hs is not None else self._not_found()
             return self._ok(learn_framing(ID_TO_HOST.get(arg) if arg else None))
 
         if cmd in ("shot", "setshot"):
@@ -2162,6 +2189,11 @@ class Handler(BaseHTTPRequestHandler):
                   "sethome": sethome_cam, "take": take_cam, "auto": auto_cam}[cmd]
             if arg is None:
                 return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in PTZ_HOSTS))
+            if "," in arg:
+                hs = _host_list(arg)
+                if hs is None:
+                    return self._not_found()
+                return self._ok(" ".join(f"{cid(h)}:{fn(h)}" for h in hs))
             h = ID_TO_HOST.get(arg)
             return self._ok(f"{arg}:{fn(h)}") if h else self._not_found()
 
@@ -2179,6 +2211,7 @@ if __name__ == "__main__":
         notify_companion(_h, public_state(_h))
         push_shot_vars(_h)
         push_home_var(_h)
+        push_stage_var(_h)
     print(f"READY — control on :{PORT}   dashboard: http://localhost:{PORT}/dashboard",
           flush=True)
     print("  per-cam: /toggle /take /sethome /follow?x=&y= /auto   (id = octet or 1-5)",
