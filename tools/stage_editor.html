@@ -82,6 +82,9 @@
       a stage area and not inside an exclude area. Dots show people's feet live:
       <span style="color:var(--stage)">green</span> = on stage,
       <span style="color:var(--muted)">grey</span> = ignored.<br><br>
+      Draw the <b>back edge right where the LED wall meets the floor</b>. Along that edge a person
+      only counts if their knees or ankles are visible, which is how people shown on the wall
+      are told apart from people standing in front of it.<br><br>
       Saving also <b>locks the camera at its current framing</b>: if it is moved it is put back.
     </div>
   </aside>
@@ -90,6 +93,7 @@
 const OV = OVERVIEW_ID;
 const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
 const img = new Image();
+let backBand = 0.025;   // legs required within this of the stage's back edge (stage.BACK_BAND)
 let zones = [], saved = '[]', sel = -1, draft = null, drag = null, people = [], hover = null;
 const COL = {stage: '#46c846', exclude: '#e64646'};
 const HIT = 10;  // px, in canvas display pixels
@@ -114,6 +118,26 @@ function inside(x, y, pts){
 function onStage(x, y){
   if (!zones.some(z => z.kind === 'stage' && inside(x, y, z.points))) return false;
   return !zones.some(z => z.kind === 'exclude' && inside(x, y, z.points));
+}
+// Top of a polygon's outline at column x — the stage's back edge there.
+function topAt(x, pts){
+  let best = null;
+  for (let i = 0; i < pts.length; i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % pts.length];
+    if (x0 === x1 || x < Math.min(x0, x1) || x > Math.max(x0, x1)) continue;
+    const y = y0 + (x - x0) * (y1 - y0) / (x1 - x0);
+    if (best === null || y < best) best = y;
+  }
+  return best;
+}
+// Same rule as the server: near the back edge a person needs visible legs, because a
+// picture on the LED wall has its "feet" on that same line but no legs.
+function judge(pp){
+  const [x, y] = pp.feet;
+  if (!onStage(x, y)) return false;
+  const tops = zones.filter(z => z.kind === 'stage').map(z => topAt(x, z.points)).filter(t => t !== null);
+  const atBack = tops.length && y - Math.min(...tops) < backBand;
+  return !(atBack && pp.legs === false);
 }
 const dirty = () => JSON.stringify(zones) !== saved;
 
@@ -148,7 +172,7 @@ function draw(){
   }
   // People: judged live against the areas as drawn right now, saved or not.
   for (const pp of people) {
-    const [bx, by, bw, bh] = pp.box, on = zones.length ? onStage(...pp.feet) : null;
+    const [bx, by, bw, bh] = pp.box, on = zones.length ? judge(pp) : null;
     const c = on === null ? '#ffaa00' : on ? '#46c846' : '#999';
     ctx.lineWidth = (on ? 3 : 1.5) * k; ctx.strokeStyle = c;
     ctx.strokeRect(bx * cv.width, by * cv.height, bw * cv.width, bh * cv.height);
@@ -256,6 +280,7 @@ window.addEventListener('beforeunload', ev => { if (dirty()) { ev.preventDefault
 async function load(){
   const d = await (await fetch('/stage/zones')).json();
   zones = d.zones.map(z => ({name: z.name, kind: z.kind, points: z.points}));
+  if (d.back_band != null) backBand = d.back_band;
   saved = JSON.stringify(zones); sel = -1; renderList(); draw();
 }
 function revert(){ draft = null; load().then(() => msg('Reverted to the saved areas.')); }
@@ -263,7 +288,7 @@ async function save(){
   if (draft) finishDraft();
   if (!zones.some(z => z.kind === 'stage')) { msg('Draw at least one stage area first.', 'err'); return; }
   const r = await (await fetch('/stage/zones', {method: 'POST',
-    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({zones})})).json();
+    headers: {'Content-Type': 'application/json'}, body: JSON.stringify({zones, back_band: backBand})})).json();
   if (!r.ok) return msg('Not saved: ' + r.error, 'err');
   saved = JSON.stringify(zones); status();
   msg(r.locked ? 'Saved. Camera locked at this framing.' : 'Saved, but the camera position could not be read — not locked.', r.locked ? 'ok' : 'err');
@@ -282,7 +307,7 @@ async function poll(){
   try {
     const d = await (await fetch('/stage/people')).json();
     people = d.people;
-    const on = zones.length ? people.filter(p => onStage(...p.feet)).length : 0;
+    const on = zones.length ? people.filter(judge).length : 0;
     const lk = document.getElementById('lock'), pe = document.getElementById('people');
     lk.textContent = d.moved ? 'MOVED — returning to locked framing' : 'camera locked';
     lk.className = 'pill ' + (d.moved ? 'warn' : 'ok');

@@ -814,6 +814,11 @@ def _overview_pose():
 def _overview_worker() -> None:
     global overview_people, overview_size, overview_fps, overview_t
     from ptztrack.track.loop import _boost
+    from ptztrack.detect.pose import PoseDetector
+    # The POSE model, not the plain detector: at the back edge a person only counts if
+    # their knees or ankles are visible, which is what tells a real person standing
+    # against the LED wall from a picture of one on it (see stage.BACK_BAND).
+    pose_det = PoseDetector(POSE_MODEL, min_score=0.35, imgsz=OVERVIEW_IMGSZ)
     period = 1.0 / OVERVIEW_HZ
     while True:
         t0 = time.monotonic()
@@ -829,14 +834,15 @@ def _overview_worker() -> None:
         # person on a whole-stage wide shot big enough for the detector to find.
         x0, y0, x1, y1 = m.crop(fw, fh)
         try:
-            lp.detector.imgsz = OVERVIEW_IMGSZ
             crop = frame[y0:y1, x0:x1]
-            found = lp.detector.detect(_boost(crop) if lp.boost else crop)
+            found = pose_det.detect(_boost(crop) if lp.boost else crop)
         except Exception as e:
             print(f"overview detect error: {e}", flush=True)
             time.sleep(1.0)
             continue
-        boxes = [Box(b.x + x0, b.y + y0, b.w, b.h, b.score) for b in found]
+        boxes = [Box(b.x + x0, b.y + y0, b.w, b.h, b.score,
+                     tuple((k[0] + x0, k[1] + y0, k[2]) for k in b.keypoints)
+                     if b.keypoints else None) for b in found]
         # Zones drawn at a framing the head is no longer at are wrong, so while it is off
         # its locked framing nobody is judged at all (None) rather than judged badly.
         if m.configured and not overview_moved:
@@ -2050,6 +2056,7 @@ class Handler(BaseHTTPRequestHandler):
                     people, (fw, fh) = list(overview_people), overview_size
                 out = [{"box": [b.x / fw, b.y / fh, b.w / fw, b.h / fh],
                         "feet": list(stagemod.feet(b, fw, fh)), "on_stage": on,
+                        "legs": stagemod.has_legs(b),
                         "score": round(b.score, 2)} for b, on in people]
                 return self._ok(json.dumps({"people": out, "moved": overview_moved,
                                             "fps": round(overview_fps, 1)}),
