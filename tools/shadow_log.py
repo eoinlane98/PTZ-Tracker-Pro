@@ -57,6 +57,9 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="session folder (the recorder's)")
     ap.add_argument("--minutes", type=float, help="stop by itself after this long")
     ap.add_argument("--hz", type=float, default=HZ)
+    # The log is tiny (~35 MB/hour), so it can run far closer to a full disk than the
+    # video can — and it is the part worth keeping if the disk dips and the video stops.
+    ap.add_argument("--min-free-gb", type=float, default=MIN_FREE_GB)
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     root = os.path.join(os.path.dirname(__file__), "..")
@@ -73,8 +76,8 @@ def main() -> int:
     with open(path, "a") as f:
         while end is None or time.time() < end:
             t0 = time.time()
-            if shutil.disk_usage(args.out).free / 1e9 < MIN_FREE_GB:
-                print(f"free disk under {MIN_FREE_GB} GB — stopping", flush=True)
+            if shutil.disk_usage(args.out).free / 1e9 < args.min_free_gb:
+                print(f"free disk under {args.min_free_gb} GB — stopping", flush=True)
                 break
             try:
                 ov = json.loads(get("/stage/people"))
