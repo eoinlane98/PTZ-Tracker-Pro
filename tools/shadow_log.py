@@ -36,7 +36,8 @@ from ptztrack.camera.aw import AWClient                     # noqa: E402
 from ptztrack.detect.pose import PoseDetector               # noqa: E402
 from ptztrack.track import floor                            # noqa: E402
 from ptztrack.track.stage import has_legs                   # noqa: E402
-from ptztrack.track.stagelink import StageLink, gate, pt_to_pixel  # noqa: E402
+from ptztrack.track.stagelink import (ANGLE_TOL, DEG_PER_UNIT, StageLink,  # noqa: E402
+                                      gate, pt_to_pixel)
 
 SERVER = "http://127.0.0.1:8765"
 HZ = 2.0
@@ -109,7 +110,8 @@ def main() -> int:
                     if q is not None and k:
                         targets.append(pt_to_pixel(q[0], q[1], fw, fh, pt[0], pt[1], k,
                                                    PAN_DIR))
-                kept = gate(boxes, targets, fw, fh) if targets else []
+                kept = (gate(boxes, targets, fw, fh,
+                             min_x_px=ANGLE_TOL * abs(k) / DEG_PER_UNIT) if targets else [])
                 feet_in = [b for b in boxes if b.y + b.h < 0.97 * fh]
                 single = len(on) == 1 and len(feet_in) == 1
                 singles += single

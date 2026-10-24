@@ -200,3 +200,25 @@ def test_front_and_back_spots_enable_the_2d_fit():
     link.refit()
     assert link.mode == "2d"
     assert link.overview_to_pt(0.4, 0.56) == pytest.approx(truth(0.4, 0.56), abs=1e-6)
+
+
+def test_front_row_head_cut_off_at_the_bottom_does_not_steal_the_presenter():
+    # Wide shot: the presenter stands on stage with feet in frame; a front-row head is
+    # cut off at the bottom of the picture and overlaps the stage. The presenter's feet
+    # are predicted INSIDE the frame, so a box with no feet cannot be them.
+    presenter = person(300, 200, h=70, w=25)
+    head = Box(260, 150, 120, 210)            # bottom at 360 = cut off, top above feet
+    assert gate([head, presenter], [(305, 204)], FW, FH) == [presenter]
+    assert gate([head], [(305, 204)], FW, FH) == []
+
+
+def test_cut_off_box_still_matches_when_the_feet_are_below_the_frame():
+    tight = Box(250, 30, 140, 330)
+    assert gate([tight], [(318, 340)], FW, FH) == [tight]     # feet at the bottom edge
+    assert gate([tight], [(318, 300)], FW, FH) == []          # feet should be visible
+
+
+def test_angle_floor_widens_a_tight_shot():
+    p = person(320, 340, w=30)
+    assert gate([p], [(400, 340)], FW, FH) == []
+    assert gate([p], [(400, 340)], FW, FH, min_x_px=90) == [p]

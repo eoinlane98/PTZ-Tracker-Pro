@@ -1028,7 +1028,11 @@ def _make_stage_gate(h: str):
     def gate(boxes, fw, fh, pt, zoom):
         targets = _stage_targets(h, fw, fh, pt, zoom)
         stage_targets[h] = targets
-        return boxes if targets is None else stagelink.gate(boxes, targets, fw, fh)
+        if targets is None:
+            return boxes
+        k = _ptz_k(h, zoom)
+        min_x = stagelink.ANGLE_TOL * abs(k) / stagelink.DEG_PER_UNIT if k else 0.0
+        return stagelink.gate(boxes, targets, fw, fh, min_x_px=min_x)
     return gate
 
 

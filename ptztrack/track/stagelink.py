@@ -240,8 +240,18 @@ def depth_spread(pts: list[tuple[float, float]]) -> float:
     return float(off.max() - off.min())
 
 
+# Measured on a 1h25 shadow run (2026-10-24): an on-stage person's predicted feet land a
+# median 1.7-2.9 degrees from where the PTZ sees them, 80% within ~4-6 — the presenter walks
+# and gestures between the overview's sighting and the PTZ's frame, and boxes swing with
+# their arms. No refit removed that (refitting from 15k matches moved the median by <0.6).
+# So the sideways tolerance has a floor in DEGREES, not only a share of the frame: at a
+# wide zoom 8% of the frame is several degrees, but at a tight one it is well under one.
+ANGLE_TOL = 5.0
+
+
 def gate(boxes: list[Box], targets: list[tuple[float, float]], fw: int, fh: int,
-         x_tol: float = 0.08, y_tol: float = 0.6, crop_edge: float = 0.97) -> list[Box]:
+         x_tol: float = 0.08, y_tol: float = 0.6, crop_edge: float = 0.97,
+         min_x_px: float = 0.0, crop_below: float = 0.9) -> list[Box]:
     """Keep only the PTZ detections that an on-stage person accounts for.
 
     ``targets`` are where the overview's on-stage people's FEET should appear in this
@@ -250,19 +260,24 @@ def gate(boxes: list[Box], targets: list[tuple[float, float]], fw: int, fh: int,
     LED wall directly behind them loses to the presenter themselves.
 
     Plausibly the same person:
-      * horizontally within ``x_tol`` of the frame width or one box width, whichever is
-        larger — across the stage the mapping is accurate;
+      * horizontally within ``x_tol`` of the frame width, one box width or
+        ``min_x_px`` (the caller's ANGLE_TOL in pixels), whichever is largest;
       * vertically, judged loosely because depth is the weak axis from an overview that
         sees the stage nearly edge-on: if the box's feet are in frame they must be
-        within ``y_tol`` of the box's own height of the target; if the feet are cropped
-        off the bottom of the frame (a tight or cowboy shot), the target's feet only
-        have to be below the top of the box.
+        within ``y_tol`` of the box's own height of the target;
+      * a box CUT OFF by the bottom of the frame (a tight or cowboy shot) only matches a
+        target whose feet are predicted at or below the bottom of the picture (past
+        ``crop_below`` of its height) and below the top of the box. Without the first
+        half of that, on a wide shot the heads of the audience nearest the camera — cut
+        off at the bottom of frame and overlapping the stage — matched the presenter with
+        a free pass on height and won the match from them (measured: Cam 3 kept the
+        real presenter only 54% of the time, and the green box was a front-row head).
     """
     pairs = []
     for ti, (tx, ty) in enumerate(targets):
         for bi, b in enumerate(boxes):
             dx = abs(b.cx - tx)
-            if dx > max(x_tol * fw, b.w):
+            if dx > max(x_tol * fw, b.w, min_x_px):
                 continue
             bottom = b.y + b.h
             if bottom < crop_edge * fh:
@@ -270,7 +285,7 @@ def gate(boxes: list[Box], targets: list[tuple[float, float]], fw: int, fh: int,
                 if dy > y_tol * b.h:
                     continue
             else:
-                if ty < b.y:
+                if ty < b.y or ty < crop_below * fh:
                     continue
                 dy = 0.0
             pairs.append((dx / fw + dy / fh, ti, bi))
